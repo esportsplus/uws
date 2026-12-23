@@ -2,9 +2,9 @@
 #define ADDON_CLIENTAPPWRAPPER_H
 
 /* V8 binding for the outbound WebSocket client role (spec A.3c). Mirrors AppWrapper.h:
- *   uWS_Client<CLIENTAPP>            -> the Client() / SSLClient() factory
+ *   uWS_Client<CLIENTAPP>            -> the WebSocketClient() / SSLWebSocketClient() factory
  *   uWS_Client_connect<CLIENTAPP>    -> client.connect(url, behavior)
- *   uWS_Client_close / _publish / _numSubscribers
+ *   uWS_Client_close<CLIENTAPP>      -> client.close()
  *
  * MUST be included AFTER AppWrapper.h: it reuses bindWebSocketBehavior() (the shared open/message/...
  * lambda binder) and readOptionsObject() from there. AppWrapper.h has no include guard, so this header
@@ -206,11 +206,6 @@ void uWS_Client_connect(const FunctionCallbackInfo<Value> &args) {
         if (!getVal("sendPingsAutomatically").ToLocal(&v)) { return; }
         if (!v->IsUndefined()) { behavior.sendPingsAutomatically = v->BooleanValue(isolate); }
     }
-    {
-        Local<Value> v;
-        if (!getVal("compression").ToLocal(&v)) { return; }
-        if (!v->IsUndefined()) { int compression; if (!requireInt32(args, v, &compression)) return; behavior.compression = (uWS::CompressOptions) compression; }
-    }
 
     /* --- client-specific settings --- */
     {
@@ -278,8 +273,8 @@ void uWS_Client_connect(const FunctionCallbackInfo<Value> &args) {
         }
     }
 
-    /* --- proxy: an explicit per-connect proxy overrides the Client default; '' disables it; absent
-     * inherits the Client default. A bad proxy URL throws URL_INVALID synchronously (before pcd is
+    /* --- proxy: an explicit per-connect proxy overrides the client's default; '' disables it; absent
+     * inherits the client's default. A bad proxy URL throws URL_INVALID synchronously (before pcd is
      * allocated, so nothing leaks). --- */
     {
         Local<Value> v;
@@ -370,10 +365,10 @@ void uWS_Client_connect(const FunctionCallbackInfo<Value> &args) {
         };
     }
 
-    /* --- shared handler lambdas (open/message/drain/close/dropped/ping/pong/subscription), bound the
+    /* --- shared handler lambdas (open/message/drain/close/dropped/ping/pong), bound the
      * same way as the server so the contract cannot drift. The client ws objects are cloned from
      * clientWsTemplate[SSL]. --- */
-    UniquePersistent<Function> openPf, messagePf, drainPf, closePf, droppedPf, pingPf, pongPf, subscriptionPf;
+    UniquePersistent<Function> openPf, messagePf, drainPf, closePf, droppedPf, pingPf, pongPf;
     auto readClientFunction = [&](const char *name, UniquePersistent<Function> &persistent) {
         Local<Value> value;
         if (!getVal(name).ToLocal(&value)) return false;
@@ -384,14 +379,14 @@ void uWS_Client_connect(const FunctionCallbackInfo<Value> &args) {
     if (!readClientFunction("open", openPf) || !readClientFunction("message", messagePf) ||
         !readClientFunction("drain", drainPf) || !readClientFunction("close", closePf) ||
         !readClientFunction("dropped", droppedPf) || !readClientFunction("ping", pingPf) ||
-        !readClientFunction("pong", pongPf) || !readClientFunction("subscription", subscriptionPf)) {
+        !readClientFunction("pong", pongPf)) {
         delete pcd;
         return;
     }
 
     bindWebSocketBehavior(isolate, perContextData, &perContextData->clientWsTemplate[SSL ? 1 : 0], behavior,
         std::move(openPf), std::move(messagePf), std::move(drainPf), std::move(closePf),
-        std::move(droppedPf), std::move(pingPf), std::move(pongPf), std::move(subscriptionPf));
+        std::move(droppedPf), std::move(pingPf), std::move(pongPf));
 
     /* --- dial --- */
     try {
@@ -441,57 +436,7 @@ void uWS_Client_close(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
-/* client.publish(topic, message, isBinary?, compress?) -> bool */
-template <typename CLIENTAPP>
-void uWS_Client_publish(const FunctionCallbackInfo<Value> &args) {
-    Isolate *isolate = args.GetIsolate();
-    CLIENTAPP *app = (CLIENTAPP *) getInternalPointer(args.This());
-
-    if (!app) {
-        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "CLIENT_CLOSED", NewStringType::kNormal).ToLocalChecked())));
-        return;
-    }
-
-    if (missingArguments(2, args)) {
-        return;
-    }
-
-    NativeString topic(isolate, args[0]);
-    if (topic.isInvalid(args)) {
-        return;
-    }
-    NativeString message(isolate, args[1]);
-    if (message.isInvalid(args)) {
-        return;
-    }
-
-    bool ok = app->publish(topic.getString(), message.getString(),
-        args[2]->BooleanValue(isolate) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, args[3]->BooleanValue(isolate));
-    args.GetReturnValue().Set(Boolean::New(isolate, ok));
-}
-
-/* client.numSubscribers(topic) -> integer */
-template <typename CLIENTAPP>
-void uWS_Client_numSubscribers(const FunctionCallbackInfo<Value> &args) {
-    Isolate *isolate = args.GetIsolate();
-    CLIENTAPP *app = (CLIENTAPP *) getInternalPointer(args.This());
-
-    if (!app) {
-        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "CLIENT_CLOSED", NewStringType::kNormal).ToLocalChecked())));
-        return;
-    }
-
-    if (missingArguments(1, args)) {
-        return;
-    }
-    NativeString topic(isolate, args[0]);
-    if (topic.isInvalid(args)) {
-        return;
-    }
-    args.GetReturnValue().Set(Integer::New(isolate, app->numSubscribers(topic.getString())));
-}
-
-/* Client(options?) / SSLClient(options) factory (spec A.3c). Mirrors uWS_App. */
+/* WebSocketClient(options?) / SSLWebSocketClient(options) factory (spec A.3c). Mirrors uWS_App. */
 template <typename CLIENTAPP>
 void uWS_Client(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
@@ -505,7 +450,7 @@ void uWS_Client(const FunctionCallbackInfo<Value> &args) {
     CLIENTAPP *app = new CLIENTAPP(options);
     if (app->constructorFailed()) {
         delete app;
-        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "Client construction failed", NewStringType::kNormal).ToLocalChecked())));
+        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "WebSocketClient construction failed", NewStringType::kNormal).ToLocalChecked())));
         return;
     }
 
@@ -535,13 +480,11 @@ void uWS_Client(const FunctionCallbackInfo<Value> &args) {
 
     if (perContextData->clientAppTemplate[clientTypeIndex].IsEmpty()) {
         Local<FunctionTemplate> clientTemplate = FunctionTemplate::New(isolate);
-        clientTemplate->SetClassName(String::NewFromUtf8(isolate, std::is_same<CLIENTAPP, uWS::SSLClientApp>::value ? "uWS.SSLClient" : "uWS.Client", NewStringType::kNormal).ToLocalChecked());
+        clientTemplate->SetClassName(String::NewFromUtf8(isolate, std::is_same<CLIENTAPP, uWS::SSLClientApp>::value ? "uWS.SSLWebSocketClient" : "uWS.WebSocketClient", NewStringType::kNormal).ToLocalChecked());
         clientTemplate->InstanceTemplate()->SetInternalFieldCount(1);
 
         clientTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "connect", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_Client_connect<CLIENTAPP>, args.Data()));
         clientTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_Client_close<CLIENTAPP>, args.Data()));
-        clientTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "publish", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_Client_publish<CLIENTAPP>, args.Data()));
-        clientTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "numSubscribers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_Client_numSubscribers<CLIENTAPP>, args.Data()));
 
         perContextData->clientAppTemplate[clientTypeIndex].Reset(isolate, clientTemplate);
     }

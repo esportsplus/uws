@@ -1,4 +1,4 @@
-import { App, SHARED_COMPRESSOR } from '../../src/index';
+import { App } from '../../src/index';
 
 
 const PORT = Number(process.env.PORT ?? 9001);
@@ -6,7 +6,6 @@ const PORT = Number(process.env.PORT ?? 9001);
 
 App()
     .ws('/*', {
-        compression: SHARED_COMPRESSOR,
         idleTimeout: 0,
         maxBackpressure: 256 * 1024 * 1024,
         maxPayloadLength: 100 * 1024 * 1024,

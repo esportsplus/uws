@@ -1,5 +1,5 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { App, Client, SSLApp, us_listen_socket_close, us_socket_local_port } from '../../src/index';
+import { App, SSLApp, us_listen_socket_close, us_socket_local_port, WebSocketClient } from '../../src/index';
 
 
 type Scenario = 'resolving' | 'connecting' | 'handshaking' | 'open' | 'cooperative'
@@ -48,7 +48,7 @@ if (scenario.startsWith('server-')) {
     }
 }
 else {
-    let client = Client(),
+    let client = WebSocketClient(),
         url: string;
 
     if (scenario === 'closed') {

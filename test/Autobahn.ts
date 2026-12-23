@@ -1,9 +1,9 @@
-import { App, DEDICATED_COMPRESSOR, DISABLED, SHARED_COMPRESSOR, SSLApp, us_listen_socket_close } from '../src/index';
-import type { CompressOptions, TemplatedApp, us_listen_socket } from '../src/index';
+import { App, SSLApp, us_listen_socket_close } from '../src/index';
+import type { TemplatedApp, us_listen_socket } from '../src/index';
 
 
 type Settings = {
-    compression: CompressOptions;
+    compression: boolean;
     port: number;
     pubsub: boolean;
     ssl: boolean;
@@ -64,8 +64,8 @@ function listenWithSettings(settings: Settings): void {
 }
 
 
-listenWithSettings({ compression: DISABLED, port: 9001, pubsub: false, ssl: false });
-listenWithSettings({ compression: SHARED_COMPRESSOR, port: 9002, pubsub: false, ssl: true });
-listenWithSettings({ compression: DEDICATED_COMPRESSOR, port: 9003, pubsub: false, ssl: false });
-listenWithSettings({ compression: DISABLED, port: 9004, pubsub: true, ssl: false });
-listenWithSettings({ compression: DISABLED, port: 9005, pubsub: true, ssl: true });
+listenWithSettings({ compression: false, port: 9001, pubsub: false, ssl: false });
+listenWithSettings({ compression: true, port: 9002, pubsub: false, ssl: true });
+listenWithSettings({ compression: true, port: 9003, pubsub: false, ssl: false });
+listenWithSettings({ compression: false, port: 9004, pubsub: true, ssl: false });
+listenWithSettings({ compression: false, port: 9005, pubsub: true, ssl: true });

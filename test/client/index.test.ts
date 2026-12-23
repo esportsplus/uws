@@ -1,8 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { constants, deflateRawSync } from 'node:zlib';
-import { App, Client, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SSLApp, SSLClient } from '../../src/index';
+import { App, SSLApp, SSLWebSocketClient, WebSocketClient } from '../../src/index';
 import { dial, listen, sleep, startConnectProxy, text } from '../harness';
 import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import type { TemplatedApp, TemplatedClient } from '../../src/index';
@@ -46,14 +45,6 @@ function build(): TemplatedApp {
             ws.send(data, isBinary);
         }
     });
-    app.ws('/echo-shared', {
-        compression: SHARED_COMPRESSOR,
-        message: (ws, data, isBinary) => { ws.send(data, isBinary, true); }
-    });
-    app.ws('/echo-dedicated', {
-        compression: DEDICATED_COMPRESSOR,
-        message: (ws, data, isBinary) => { ws.send(data, isBinary, true); }
-    });
     app.ws('/capture', {
         open: () => {},
         upgrade: (res, req, context) => {
@@ -93,11 +84,6 @@ function build(): TemplatedApp {
     app.ws('/reject', {
         upgrade: (res) => {
             res.writeStatus('403 Forbidden').end('no');
-        }
-    });
-    app.ws('/pubsub', {
-        open: (ws) => {
-            ws.subscribe('room');
         }
     });
 
@@ -190,7 +176,7 @@ function upgradeResponse(key: string, overrides: Record<string, string | null> =
 
 beforeAll(() => {
     server = listen(build());
-    client = Client();
+    client = WebSocketClient();
 });
 
 afterAll(() => {
@@ -205,7 +191,7 @@ afterAll(() => {
 
 describe('throwing option getters', () => {
     it('throws when the connect maxPayloadLength getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -218,7 +204,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect headers getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -231,7 +217,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect header value getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -244,7 +230,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect protocols getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -257,7 +243,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect protocol element getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -272,7 +258,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect userData getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -285,7 +271,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect open getter throws', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -298,7 +284,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect open getter throws after userData is provided', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -312,7 +298,7 @@ describe('throwing option getters', () => {
     });
 
     it('throws when the connect failed getter throws after userData is provided', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             expect(() => disposable.connect(`ws://127.0.0.1:${server.port}/echo`, {
@@ -325,12 +311,12 @@ describe('throwing option getters', () => {
         }
     });
 
-    it('throws when the Client proxy getter throws', () => {
+    it('throws when the client proxy getter throws', () => {
         let disposable: TemplatedClient | undefined;
 
         try {
             expect(() => {
-                disposable = Client({
+                disposable = WebSocketClient({
                     get proxy(): never { throw new Error('boom'); }
                 });
             }).toThrow('boom');
@@ -343,7 +329,7 @@ describe('throwing option getters', () => {
 
 describe('connect handler validation', () => {
     it('throws for a null open handler', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             // @ts-expect-error Exercise runtime validation of an invalid handler.
@@ -355,7 +341,7 @@ describe('connect handler validation', () => {
     });
 
     it('throws for a string message handler', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             // @ts-expect-error Exercise runtime validation of an invalid handler.
@@ -367,7 +353,7 @@ describe('connect handler validation', () => {
     });
 
     it('throws for an object close handler', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             // @ts-expect-error Exercise runtime validation of an invalid handler.
@@ -379,7 +365,7 @@ describe('connect handler validation', () => {
     });
 
     it('throws for a string failed handler', () => {
-        let disposable = Client();
+        let disposable = WebSocketClient();
 
         try {
             // @ts-expect-error Exercise runtime validation of an invalid handler.
@@ -392,7 +378,7 @@ describe('connect handler validation', () => {
 
     it('accepts valid handlers and echoes a text message', async () => {
         let echo = listen(build()),
-            disposable = Client(),
+            disposable = WebSocketClient(),
             dialed!: ReturnType<typeof dial>,
             timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -550,7 +536,7 @@ describe('outbound handshake failures', () => {
     });
 
     it('does not require a failed handler', async () => {
-        let disposable = Client(),
+        let disposable = WebSocketClient(),
             opened = false;
 
         try {
@@ -576,7 +562,7 @@ describe('outbound handshake failures', () => {
 
     it('reports TLS_HANDSHAKE for a plaintext response to TLS', async () => {
         let plaintext = await raw(() => 'HTTP/1.1 400 Bad Request\r\n\r\n', 'first-byte'),
-            secure = SSLClient({ reject_unauthorized: false });
+            secure = SSLWebSocketClient({ reject_unauthorized: false });
 
         try {
             let error = await dial(secure, `wss://127.0.0.1:${plaintext.port}/`).failed;
@@ -606,13 +592,15 @@ describe('outbound handshake failures', () => {
 
     it('times out a silent handshake with ms precision', async () => {
         let silent = await raw(() => null),
-            start = Date.now(),
+            // Monotonic: a wall clock adjustment during the wait must not count.
+            start = performance.now(),
             dialed = dial(client, `ws://127.0.0.1:${silent.port}/`, { handshakeTimeout: 1000 }),
-            error = await dialed.failed;
+            error = await dialed.failed,
+            elapsed = performance.now() - start;
 
         expect(error.code).toBe('ETIMEDOUT');
-        expect(Date.now() - start).toBeGreaterThan(900);
-        expect(Date.now() - start).toBeLessThan(3500);
+        expect(elapsed).toBeGreaterThan(900);
+        expect(elapsed).toBeLessThan(3500);
     }, 8000);
 
     it('throws URL_INVALID without firing connection callbacks', () => {
@@ -625,7 +613,7 @@ describe('outbound handshake failures', () => {
             'ws://127.0.0.1:9001/\r\nX-Injected: 1',
             'ws://127.0.0.1:9001/path\nfoo'
         ]) {
-            let disposable = Client(),
+            let disposable = WebSocketClient(),
                 failed = false,
                 opened = false;
 
@@ -649,7 +637,7 @@ describe('outbound handshake failures', () => {
             { host: 'x' },
             { 'x-a': 'v\r\nInjected: 1' }
         ]) {
-            let disposable = Client(),
+            let disposable = WebSocketClient(),
                 failed = false,
                 opened = false;
 
@@ -670,7 +658,7 @@ describe('outbound handshake failures', () => {
 
     it('rejects unsafe protocols with HEADER_INVALID without firing connection callbacks', () => {
         for (let protocols of [['a\r\nb'], ['a,b']]) {
-            let disposable = Client(),
+            let disposable = WebSocketClient(),
                 failed = false,
                 opened = false;
 
@@ -690,77 +678,13 @@ describe('outbound handshake failures', () => {
     });
 });
 
-describe('outbound lifecycle and pub/sub', () => {
-    it('fans out client.publish to subscribed sockets', async () => {
-        let first = dial(client, `ws://127.0.0.1:${server.port}/echo`),
-            second = dial(client, `ws://127.0.0.1:${server.port}/echo`),
-            firstWs = await first.opened,
-            secondWs = await second.opened;
-
-        firstWs.subscribe('room');
-        secondWs.subscribe('room');
-        client.publish('room', 'broadcast');
-
-        let a = await first.next(),
-            b = await second.next();
-
-        expect(text(a.data)).toBe('broadcast');
-        expect(text(b.data)).toBe('broadcast');
-
-        firstWs.close();
-        secondWs.close();
-        await Promise.all([first.closed, second.closed]);
-    });
-
-    it.each([['client', false], ['client', true], ['ws', false], ['ws', true]] as const)('fans out a big %s.publish, compress %s', async (publisher, compress) => {
-        let echo = await wsServer((peer) => { peer.on('error', () => {}); peer.on('message', (data) => { peer.send((data as Buffer).toString()); }); }, true),
-            options = { compression: SHARED_COMPRESSOR, maxPayloadLength: 1024 * 1024 },
-            first = dial(client, `ws://127.0.0.1:${echo.port}/`, options),
-            second = dial(client, `ws://127.0.0.1:${echo.port}/`, options),
-            payload = randomBytes(20000).toString('hex'),
-            firstWs = await first.opened,
-            secondWs = await second.opened,
-            outcome = (dialed: typeof first): Promise<string> => Promise.race([
-                dialed.next().then(({ data }) => text(data)),
-                dialed.closed.then(({ code, reason }) => `closed ${code} ${reason}`)
-            ]);
-
-        firstWs.subscribe('big');
-        secondWs.subscribe('big');
-
-        if (publisher === 'ws') {
-            expect(firstWs.publish('big', payload, false, compress)).toBe(true);
-            expect(await outcome(second)).toBe(payload);
-            // A socket does not receive its own publish.
-            firstWs.send('own');
-            expect(await outcome(first)).toBe('own');
-        }
-        else {
-            expect(client.publish('big', payload, false, compress)).toBe(true);
-            expect(await Promise.all([outcome(first), outcome(second)])).toEqual([payload, payload]);
-        }
-
-        await echo.close();
-        await Promise.all([first.closed, second.closed]);
-    });
-
-    it('delivers a batched client.publish run in order', async () => {
+describe('outbound lifecycle', () => {
+    it('has no pub/sub', async () => {
         let dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`),
-            ws = await dialed.opened,
-            expected = Array.from({ length: 40 }, (_, i) => `msg-${i}`),
-            received: string[] = [];
+            ws = await dialed.opened;
 
-        ws.subscribe('room');
-
-        for (let payload of expected) {
-            client.publish('room', payload);
-        }
-
-        for (let i = 0; i < expected.length; i++) {
-            received.push(text((await dialed.next()).data));
-        }
-
-        expect(received).toEqual(expected);
+        for (let name of ['numSubscribers', 'publish']) { expect(name in client).toBe(false); }
+        for (let name of ['getTopics', 'isSubscribed', 'publish', 'subscribe', 'unsubscribe']) { expect(name in ws).toBe(false); }
 
         ws.close();
         await dialed.closed;
@@ -770,7 +694,7 @@ describe('outbound lifecycle and pub/sub', () => {
      * server would instead complete the TCP connect and close() would correctly fire failed. So this needs
      * an unroutable destination that stays in the connecting state - gated like the ETIMEDOUT test. */
     it.skipIf(!process.env.UWS_NET_TESTS)('cancels a pending connect on client.close() without firing callbacks', async () => {
-        let quiet = Client(),
+        let quiet = WebSocketClient(),
             dialed = dial(quiet, 'ws://192.0.2.1/', { connectTimeout: 5000 }),
             fired = false;
 
@@ -785,7 +709,7 @@ describe('outbound lifecycle and pub/sub', () => {
     });
 
     it('closes open sockets on client.close()', async () => {
-        let disposable = Client(),
+        let disposable = WebSocketClient(),
             dialed = dial(disposable, `ws://127.0.0.1:${server.port}/echo`);
 
         await dialed.opened;
@@ -949,25 +873,25 @@ describe.skipIf(!process.env.UWS_SLOW_TESTS)('outbound idle frame-phase settings
     }, 20000);
 });
 
-describe('outbound compression', () => {
+describe('outbound frames and extensions', () => {
     it.each([
         ['7-bit', 'x'.repeat(60), 2],
         ['16-bit', randomBytes(300).toString('hex'), 4],
         ['64-bit', randomBytes(80000).toString('hex'), 10]
-    ] as const)('accepts a compressed server frame with a %s length split at every header byte', async (_name, payload, header) => {
-        let data = deflateRawSync(payload, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4),
+    ] as const)('accepts a server frame with a %s length split at every header byte', async (_name, payload, header) => {
+        let data = Buffer.from(payload),
             length = header === 2 ? [data.length] : header === 4 ? [126, data.length >>> 8, data.length] : [127, 0, 0, 0, 0, data.length >>> 24, data.length >>> 16, data.length >>> 8, data.length],
-            frame = Buffer.concat([Buffer.from([0xc1, ...length]), data]);
+            frame = Buffer.concat([Buffer.from([0x81, ...length]), data]);
 
         expect(frame.length - data.length).toBe(header);
 
         await Promise.all(Array.from({ length: header }, async (_, i) => {
             let split = i + 1,
-                target = await raw((key) => upgradeResponse(key, { 'Sec-WebSocket-Extensions': 'permessage-deflate; client_no_context_takeover; server_no_context_takeover' }), 'headers', (socket) => {
+                target = await raw((key) => upgradeResponse(key), 'headers', (socket) => {
                     setTimeout(() => socket.write(frame.subarray(0, split)), 50);
                     setTimeout(() => socket.write(frame.subarray(split)), 100);
                 }),
-                dialed = dial(client, `ws://127.0.0.1:${target.port}/`, { compression: SHARED_COMPRESSOR, maxPayloadLength: 1024 * 1024 }),
+                dialed = dial(client, `ws://127.0.0.1:${target.port}/`),
                 received = await Promise.race([
                     dialed.next().then((received) => text(received.data)),
                     dialed.closed.then(({ code, reason }) => `closed ${code} ${reason}`)
@@ -979,79 +903,30 @@ describe('outbound compression', () => {
         }));
     });
 
-    it('round trips with the shared compressor', async () => {
-        let payload = 'x'.repeat(4096),
-            dialed = dial(client, `ws://127.0.0.1:${server.port}/echo-shared`, { compression: SHARED_COMPRESSOR }),
-            ws = await dialed.opened;
-
-        ws.send(payload);
-
-        expect(text((await dialed.next()).data)).toBe(payload);
-
-        ws.close();
-        await dialed.closed;
-    });
-
-    it('round trips with the dedicated compressor', async () => {
-        let payload = 'x'.repeat(4096),
-            dialed = dial(client, `ws://127.0.0.1:${server.port}/echo-dedicated`, { compression: DEDICATED_COMPRESSOR }),
-            ws = await dialed.opened;
-
-        ws.send(payload);
-
-        expect(text((await dialed.next()).data)).toBe(payload);
-
-        ws.close();
-        await dialed.closed;
-    });
-
-    // The block repeats at a distance only windows larger than the 3 KB compressor's 512 bytes can reach.
-    it.each([
-        ['256 KB', DEDICATED_COMPRESSOR, true],
-        ['32 KB', DEDICATED_COMPRESSOR_32KB, true],
-        ['3 KB', DEDICATED_COMPRESSOR_3KB, false]
-    ] as const)('compresses with the window of the configured %s compressor', async (_name, compression, reachesRepeats) => {
-        let block = randomBytes(2048),
-            payload = Buffer.concat(Array.from({ length: 8 }, () => block)),
-            resolveReceived!: (received: { data: Buffer; extensions: string; wire: number }) => void,
-            received = new Promise<{ data: Buffer; extensions: string; wire: number }>((resolve) => { resolveReceived = resolve; }),
+    it('never offers compression to a server that supports it', async () => {
+        let extensions = '',
+            payload = 'x'.repeat(4096),
             controlled = await wsServer((peer) => {
-                let socket = (peer as unknown as { _socket: Socket })._socket,
-                    before = socket.bytesRead;
-
-                peer.once('message', (data) => {
-                    resolveReceived({ data: data as Buffer, extensions: peer.extensions, wire: socket.bytesRead - before });
-                });
+                extensions = peer.extensions;
+                peer.on('message', (data) => { peer.send((data as Buffer).toString()); });
             }, true),
-            dialed = dial(client, `ws://127.0.0.1:${controlled.port}/`, { compression }),
+            dialed = dial(client, `ws://127.0.0.1:${controlled.port}/`),
             ws = await dialed.opened;
 
-        ws.send(payload, true, true);
-
-        let { data, extensions, wire } = await received;
-
-        expect(extensions).toBe('permessage-deflate');
-        expect(data.equals(payload)).toBe(true);
-
-        if (reachesRepeats) { expect(wire).toBeLessThan(block.length * 2); }
-        else { expect(wire).toBeGreaterThan(block.length * 7); }
+        ws.send(payload);
+        expect(text((await dialed.next()).data)).toBe(payload);
+        expect(extensions).toBe('');
 
         ws.close();
         await dialed.closed;
         await controlled.close();
     });
 
-    it('round trips uncompressed when the server offers none', async () => {
-        let payload = 'y'.repeat(2048),
-            dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`, { compression: SHARED_COMPRESSOR }),
-            ws = await dialed.opened;
+    it.each(['permessage-deflate', 'permessage-deflate; server_no_context_takeover', 'x-made-up'])('refuses a server that turns on %s unasked', async (extension) => {
+        let target = await raw((key) => upgradeResponse(key, { 'Sec-WebSocket-Extensions': extension })),
+            error = await dial(client, `ws://127.0.0.1:${target.port}/`).failed;
 
-        ws.send(payload);
-
-        expect(text((await dialed.next()).data)).toBe(payload);
-
-        ws.close();
-        await dialed.closed;
+        expect(error.code).toBe('HANDSHAKE_INVALID');
     });
 });
 
@@ -1060,7 +935,7 @@ describe('outbound TLS', () => {
         let tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             }), { secure: true }),
-            secure = SSLClient({ reject_unauthorized: false }),
+            secure = SSLWebSocketClient({ reject_unauthorized: false }),
             dialed = dial(secure, `wss://127.0.0.1:${tlsServer.port}/`),
             ws = await dialed.opened;
 
@@ -1076,7 +951,7 @@ describe('outbound TLS', () => {
         let tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             }), { secure: true }),
-            strict = SSLClient(),
+            strict = SSLWebSocketClient(),
             dialed = dial(strict, `wss://127.0.0.1:${tlsServer.port}/`),
             error = await dialed.failed;
 
@@ -1090,7 +965,7 @@ describe('outbound TLS', () => {
         let tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             }), { secure: true }),
-            secure = SSLClient(),
+            secure = SSLWebSocketClient(),
             dialed = dial(secure, `wss://127.0.0.1:${tlsServer.port}/`, { rejectUnauthorized: false }),
             ws = await dialed.opened;
 
@@ -1106,7 +981,7 @@ describe('outbound TLS', () => {
         let tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             }), { secure: true }),
-            lenient = SSLClient({ reject_unauthorized: false }),
+            lenient = SSLWebSocketClient({ reject_unauthorized: false }),
             dialed = dial(lenient, `wss://127.0.0.1:${tlsServer.port}/`, { rejectUnauthorized: true }),
             error = await dialed.failed;
 
@@ -1132,9 +1007,9 @@ describe('outbound proxy', () => {
         proxy.close();
     }, 5000);
 
-    it('uses a Client-level default proxy', async () => {
+    it('uses a client-level default proxy', async () => {
         let proxy = await startConnectProxy(),
-            proxied = Client({ proxy: proxy.url }),
+            proxied = WebSocketClient({ proxy: proxy.url }),
             dialed = dial(proxied, `ws://127.0.0.1:${server.port}/echo`),
             ws = await dialed.opened;
 
@@ -1148,7 +1023,7 @@ describe('outbound proxy', () => {
 
     it('per-connect proxy \'\' bypasses the client default', async () => {
         let proxy = await startConnectProxy(),
-            proxied = Client({ proxy: proxy.url }),
+            proxied = WebSocketClient({ proxy: proxy.url }),
             dialed = dial(proxied, `ws://127.0.0.1:${server.port}/echo`, { proxy: '' }),
             ws = await dialed.opened;
 
@@ -1208,7 +1083,7 @@ describe('outbound proxy', () => {
             tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             }), { secure: true }),
-            secure = SSLClient({ reject_unauthorized: false, proxy: proxy.url }),
+            secure = SSLWebSocketClient({ reject_unauthorized: false, proxy: proxy.url }),
             dialed = dial(secure, `wss://127.0.0.1:${tlsServer.port}/`),
             ws = await dialed.opened;
 
@@ -1223,7 +1098,7 @@ describe('outbound proxy', () => {
     }, 5000);
 
     it('throws URL_INVALID for a proxy without a port', () => {
-        expect(() => Client({ proxy: 'http://127.0.0.1' })).toThrow();
+        expect(() => WebSocketClient({ proxy: 'http://127.0.0.1' })).toThrow();
     });
 
     it('throws URL_INVALID for a non-http proxy scheme', () => {

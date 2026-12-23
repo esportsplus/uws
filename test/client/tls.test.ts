@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { App, Client, SSLApp, SSLClient } from '../../src/index';
+import { App, SSLApp, SSLWebSocketClient, WebSocketClient } from '../../src/index';
 import { dial, listen, text } from '../harness';
 import type { TemplatedApp, TemplatedClient } from '../../src/index';
 import type { Server } from '../harness';
@@ -22,7 +22,7 @@ const localhostHasBothFamilies = await lookup('localhost', { all: true, verbatim
     .catch(() => false);
 
 const defaultCaChildScript = `
-import { SSLApp, SSLClient, us_listen_socket_close, us_socket_local_port } from './src/index.ts';
+import { SSLApp, SSLWebSocketClient, us_listen_socket_close, us_socket_local_port } from './src/index.ts';
 
 let app = SSLApp({ cert_file_name: '.tmp/test-ca/loopback.pem', key_file_name: '.tmp/test-ca/loopback.key' }).ws('/*', {}),
     socket = await new Promise((resolve) => app.listen(0, resolve));
@@ -31,7 +31,7 @@ if (!socket) {
     throw new Error('listen failed');
 }
 
-let client = SSLClient(),
+let client = SSLWebSocketClient(),
     outcome = await new Promise((resolve) => {
         let timer = setTimeout(() => resolve('timeout'), 3000);
 
@@ -83,7 +83,7 @@ describe('outbound TLS verification', () => {
 
     it('opens with a CA-verified loopback certificate', async () => {
         let server = startTls(LOOPBACK_OPTIONS),
-            client = SSLClient({ ca_file_name: TEST_CA }),
+            client = SSLWebSocketClient({ ca_file_name: TEST_CA }),
             dialed = dial(client, `wss://127.0.0.1:${server.port}/echo`),
             ws = await dialed.opened;
 
@@ -95,7 +95,7 @@ describe('outbound TLS verification', () => {
 
     it('accepts the CA PEM inline', async () => {
         let server = startTls(LOOPBACK_OPTIONS),
-            client = SSLClient({ ca_pem: readFileSync(TEST_CA) }),
+            client = SSLWebSocketClient({ ca_pem: readFileSync(TEST_CA) }),
             dialed = dial(client, `wss://127.0.0.1:${server.port}/echo`),
             ws = await dialed.opened;
 
@@ -134,7 +134,7 @@ describe('outbound TLS verification', () => {
 
     it('reports TLS_VERIFY when a trusted certificate hostname mismatches', async () => {
         let server = startTls(LOCALHOST_OPTIONS),
-            client = SSLClient({ ca_file_name: TEST_CA }),
+            client = SSLWebSocketClient({ ca_file_name: TEST_CA }),
             dialed = dial(client, `wss://127.0.0.1:${server.port}/`),
             failed = await dialed.failed;
 
@@ -145,7 +145,7 @@ describe('outbound TLS verification', () => {
 
     it('uses servername for SNI and certificate hostname verification', async () => {
         let server = startTls(LOCALHOST_OPTIONS),
-            client = SSLClient({ ca_file_name: TEST_CA }),
+            client = SSLWebSocketClient({ ca_file_name: TEST_CA }),
             dialed = dial(client, `wss://127.0.0.1:${server.port}/echo`, { servername: 'localhost' }),
             ws = await dialed.opened;
 
@@ -157,7 +157,7 @@ describe('outbound TLS verification', () => {
 
     it('reports TLS_VERIFY when servername does not match', async () => {
         let server = startTls(LOOPBACK_OPTIONS),
-            client = SSLClient({ ca_file_name: TEST_CA }),
+            client = SSLWebSocketClient({ ca_file_name: TEST_CA }),
             dialed = dial(client, `wss://127.0.0.1:${server.port}/`, { servername: 'nomatch.invalid' }),
             failed = await dialed.failed;
 
@@ -177,7 +177,7 @@ describe('outbound TLS verification', () => {
                 }
             }),
             server = listen(app, { host: '127.0.0.1' }),
-            client = Client(),
+            client = WebSocketClient(),
             dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`, { sourceHost: '127.0.0.2' }),
             ws = await dialed.opened;
 
@@ -190,7 +190,7 @@ describe('outbound TLS verification', () => {
 
     it('reports EADDRNOTAVAIL for an unavailable sourceHost', async () => {
         let server = listen(App().ws('/*', {}), { host: '127.0.0.1' }),
-            client = Client(),
+            client = WebSocketClient(),
             dialed = dial(client, `ws://127.0.0.1:${server.port}/`, { sourceHost: '203.0.113.7' }),
             failed = await dialed.failed;
 
@@ -202,7 +202,7 @@ describe('outbound TLS verification', () => {
     it('does not connect unbound when sourceHost is not an address', async () => {
         let opened = false,
             server = listen(App().ws('/*', {}), { host: '127.0.0.1' }),
-            client = Client(),
+            client = WebSocketClient(),
             dialed = dial(client, `ws://127.0.0.1:${server.port}/`, {
                 sourceHost: 'not-an-address',
                 open: () => { opened = true; }
@@ -218,7 +218,7 @@ describe('outbound TLS verification', () => {
     /* macOS only configures 127.0.0.1 on lo0, so binding 127.0.0.2 fails on both families there. */
     it.skipIf(!localhostHasBothFamilies || process.platform === 'darwin')('falls back to IPv4 when sourceHost does not match IPv6', async () => {
         let server = listen(App().ws('/*', {}), { host: '127.0.0.1' }),
-            client = Client(),
+            client = WebSocketClient(),
             dialed = dial(client, `ws://localhost:${server.port}/`, { sourceHost: '127.0.0.2' }),
             ws = await dialed.opened;
 

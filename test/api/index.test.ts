@@ -3,28 +3,8 @@ import { createServer } from 'node:net';
 import {
     App,
     DeclarativeResponse,
-    DEDICATED_COMPRESSOR,
-    DEDICATED_COMPRESSOR_3KB,
-    DEDICATED_COMPRESSOR_4KB,
-    DEDICATED_COMPRESSOR_8KB,
-    DEDICATED_COMPRESSOR_16KB,
-    DEDICATED_COMPRESSOR_32KB,
-    DEDICATED_COMPRESSOR_64KB,
-    DEDICATED_COMPRESSOR_128KB,
-    DEDICATED_COMPRESSOR_256KB,
-    DEDICATED_DECOMPRESSOR,
-    DEDICATED_DECOMPRESSOR_512B,
-    DEDICATED_DECOMPRESSOR_1KB,
-    DEDICATED_DECOMPRESSOR_2KB,
-    DEDICATED_DECOMPRESSOR_4KB,
-    DEDICATED_DECOMPRESSOR_8KB,
-    DEDICATED_DECOMPRESSOR_16KB,
-    DEDICATED_DECOMPRESSOR_32KB,
-    DISABLED,
     getParts,
     LIBUS_LISTEN_EXCLUSIVE_PORT,
-    SHARED_COMPRESSOR,
-    SHARED_DECOMPRESSOR,
     SSLApp,
     us_listen_socket_close,
     us_socket_local_port
@@ -93,29 +73,6 @@ function encode(response: DeclarativeResponse, body?: string): Encoded {
 
 
 describe('exports', () => {
-    it('exposes the compression enum with the engine bit layout', () => {
-        expect(DISABLED).toBe(0);
-        expect(SHARED_COMPRESSOR).toBe(1);
-        expect(SHARED_DECOMPRESSOR).toBe(256);
-        expect(DEDICATED_COMPRESSOR_3KB).toBe(145);
-        expect(DEDICATED_COMPRESSOR_4KB).toBe(146);
-        expect(DEDICATED_COMPRESSOR_8KB).toBe(163);
-        expect(DEDICATED_COMPRESSOR_16KB).toBe(180);
-        expect(DEDICATED_COMPRESSOR_32KB).toBe(197);
-        expect(DEDICATED_COMPRESSOR_64KB).toBe(214);
-        expect(DEDICATED_COMPRESSOR_128KB).toBe(231);
-        expect(DEDICATED_COMPRESSOR_256KB).toBe(248);
-        expect(DEDICATED_COMPRESSOR).toBe(248);
-        expect(DEDICATED_DECOMPRESSOR_512B).toBe(2304);
-        expect(DEDICATED_DECOMPRESSOR_1KB).toBe(2560);
-        expect(DEDICATED_DECOMPRESSOR_2KB).toBe(2816);
-        expect(DEDICATED_DECOMPRESSOR_4KB).toBe(3072);
-        expect(DEDICATED_DECOMPRESSOR_8KB).toBe(3328);
-        expect(DEDICATED_DECOMPRESSOR_16KB).toBe(3584);
-        expect(DEDICATED_DECOMPRESSOR_32KB).toBe(3840);
-        expect(DEDICATED_DECOMPRESSOR).toBe(3840);
-    });
-
     it('exposes listen options', () => {
         expect(LIBUS_LISTEN_EXCLUSIVE_PORT).toBe(1);
     });

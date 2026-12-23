@@ -138,6 +138,16 @@ private:
             proxyParser = &httpResponseData->proxyParser;
 #endif
 
+            /* The wait for the next request is over: from here on it has to arrive in the usual time. Arming this
+             * only once keeps the sender from extending it byte by byte. */
+            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_KEEP_ALIVE) && httpResponseData->isBetweenRequests()) {
+                httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_KEEP_ALIVE;
+                us_socket_timeout(SSL, s, HTTP_IDLE_TIMEOUT_S);
+            }
+
+            /* Still set if we responded early and are receiving the rest of that request */
+            bool respondedEarlier = httpResponseData->state & HttpResponseData<SSL>::HTTP_KEEP_ALIVE;
+
             /* The return value is entirely up to us to interpret. The HttpParser only care for whether the returned value is DIFFERENT or not from passed user */
             auto [err, returnedSocket] = httpResponseData->consumePostPadded(data, (unsigned int) length, s, proxyParser, httpContextData->maxHeaderSize, [httpContextData](void *s, HttpRequest *httpRequest) -> void * {
                 /* A prior synchronously-pipelined handler may have closed this socket; never dispatch
@@ -307,6 +317,9 @@ private:
                     /* All Http sockets timeout by this, and this behavior match the one in HttpResponse::cork */
                     /* Warning: both HTTP_IDLE_TIMEOUT_S and HTTP_TIMEOUT_S are 10 seconds and both are used the same */
                     ((AsyncSocket<SSL> *) s)->timeout(HTTP_IDLE_TIMEOUT_S);
+                } else if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_KEEP_ALIVE) && (!respondedEarlier || httpResponseData->isBetweenRequests())) {
+                    /* Only now is it known whether more of a request is on its way */
+                    ((HttpResponse<SSL> *) s)->armKeepAliveTimeout();
                 }
 
                 /* We need to check if we should close this socket here now */
@@ -392,12 +405,17 @@ private:
                         /* We need to force close after sending FIN since we want to hinder
                          * clients from keeping to send their huge data */
                         asyncSocket->close();
+                        return s;
                     }
                 }
             }
 
             /* Expect another writable event, or another request within the timeout */
-            asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_KEEP_ALIVE) {
+                ((HttpResponse<SSL> *) s)->armKeepAliveTimeout();
+            } else {
+                asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
+            }
 
             return s;
         });

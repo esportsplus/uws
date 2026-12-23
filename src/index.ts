@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { getCACertificates } from 'node:tls';
 import { MAX_U8, MAX_U16, PACKAGE_NAME } from './constants';
+import reconnect from './reconnect';
 import type { ClientOptions, NativeModule, RecognizedString, TemplatedClient } from './types';
 
 
@@ -74,67 +75,28 @@ const uws = native();
 
 const App = uws.App;
 
-const Client = uws.Client;
-
-const DEDICATED_COMPRESSOR = uws.DEDICATED_COMPRESSOR;
-
-const DEDICATED_COMPRESSOR_3KB = uws.DEDICATED_COMPRESSOR_3KB;
-
-const DEDICATED_COMPRESSOR_4KB = uws.DEDICATED_COMPRESSOR_4KB;
-
-const DEDICATED_COMPRESSOR_8KB = uws.DEDICATED_COMPRESSOR_8KB;
-
-const DEDICATED_COMPRESSOR_16KB = uws.DEDICATED_COMPRESSOR_16KB;
-
-const DEDICATED_COMPRESSOR_32KB = uws.DEDICATED_COMPRESSOR_32KB;
-
-const DEDICATED_COMPRESSOR_64KB = uws.DEDICATED_COMPRESSOR_64KB;
-
-const DEDICATED_COMPRESSOR_128KB = uws.DEDICATED_COMPRESSOR_128KB;
-
-const DEDICATED_COMPRESSOR_256KB = uws.DEDICATED_COMPRESSOR_256KB;
-
-const DEDICATED_DECOMPRESSOR = uws.DEDICATED_DECOMPRESSOR;
-
-const DEDICATED_DECOMPRESSOR_512B = uws.DEDICATED_DECOMPRESSOR_512B;
-
-const DEDICATED_DECOMPRESSOR_1KB = uws.DEDICATED_DECOMPRESSOR_1KB;
-
-const DEDICATED_DECOMPRESSOR_2KB = uws.DEDICATED_DECOMPRESSOR_2KB;
-
-const DEDICATED_DECOMPRESSOR_4KB = uws.DEDICATED_DECOMPRESSOR_4KB;
-
-const DEDICATED_DECOMPRESSOR_8KB = uws.DEDICATED_DECOMPRESSOR_8KB;
-
-const DEDICATED_DECOMPRESSOR_16KB = uws.DEDICATED_DECOMPRESSOR_16KB;
-
-const DEDICATED_DECOMPRESSOR_32KB = uws.DEDICATED_DECOMPRESSOR_32KB;
-
-const DISABLED = uws.DISABLED;
-
 const getParts = uws.getParts;
 
 const LIBUS_LISTEN_EXCLUSIVE_PORT = uws.LIBUS_LISTEN_EXCLUSIVE_PORT;
-
-const SHARED_COMPRESSOR = uws.SHARED_COMPRESSOR;
-
-const SHARED_DECOMPRESSOR = uws.SHARED_DECOMPRESSOR;
 
 const SSLApp = uws.SSLApp;
 
 /** wss:// client. Defaults ca_pem to Node's default CA set when no CA option is given, so the
  * native layer verifies against it without the caller wiring up a bundle. */
-const SSLClient = (options: ClientOptions = {}): TemplatedClient => {
+const SSLWebSocketClient = (options: ClientOptions = {}): TemplatedClient => {
     if (options.ca_file_name === undefined && options.ca_pem === undefined) {
-        return uws.SSLClient({ ...options, ca_pem: getCACertificates('default').join('\n') });
+        options = { ...options, ca_pem: getCACertificates('default').join('\n') };
     }
 
-    return uws.SSLClient(options);
+    return reconnect(uws.SSLWebSocketClient(options));
 };
 
 const us_listen_socket_close = uws.us_listen_socket_close;
 
 const us_socket_local_port = uws.us_socket_local_port;
+
+/** ws:// client. */
+const WebSocketClient = (options: ClientOptions = {}): TemplatedClient => reconnect(uws.WebSocketClient(options));
 
 
 class DeclarativeResponse {
@@ -218,40 +180,20 @@ class DeclarativeResponse {
 
 export {
     App,
-    Client,
     DeclarativeResponse,
-    DEDICATED_COMPRESSOR,
-    DEDICATED_COMPRESSOR_3KB,
-    DEDICATED_COMPRESSOR_4KB,
-    DEDICATED_COMPRESSOR_8KB,
-    DEDICATED_COMPRESSOR_16KB,
-    DEDICATED_COMPRESSOR_32KB,
-    DEDICATED_COMPRESSOR_64KB,
-    DEDICATED_COMPRESSOR_128KB,
-    DEDICATED_COMPRESSOR_256KB,
-    DEDICATED_DECOMPRESSOR,
-    DEDICATED_DECOMPRESSOR_512B,
-    DEDICATED_DECOMPRESSOR_1KB,
-    DEDICATED_DECOMPRESSOR_2KB,
-    DEDICATED_DECOMPRESSOR_4KB,
-    DEDICATED_DECOMPRESSOR_8KB,
-    DEDICATED_DECOMPRESSOR_16KB,
-    DEDICATED_DECOMPRESSOR_32KB,
-    DISABLED,
     getParts,
     LIBUS_LISTEN_EXCLUSIVE_PORT,
-    SHARED_COMPRESSOR,
-    SHARED_DECOMPRESSOR,
     SSLApp,
-    SSLClient,
+    SSLWebSocketClient,
     us_listen_socket_close,
-    us_socket_local_port
+    us_socket_local_port,
+    WebSocketClient
 };
 
 export type {
     AppOptions,
     ClientOptions,
-    CompressOptions,
+    ClientWebSocket,
     ConnectBehavior,
     ConnectError,
     HttpRequest,

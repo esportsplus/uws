@@ -58,7 +58,6 @@ struct HandshakeData : AsyncSocketData<SSL> {
     std::string destSni;                      /* step 8: destination host for us_socket_start_tls */
     char key[24] = {};                        /* our Sec-WebSocket-Key, to verify the server's Accept */
     std::string protocols;                    /* offered subprotocols (CSV), to validate the choice */
-    CompressOptions wanted = DISABLED;        /* from behavior.compression */
     void *user = nullptr;                     /* step 10: PerConnectData (JS userData + handlers) */
     us_connect_request_t *request_ = nullptr; /* owns the ms timer; released on adoption or close */
     bool wantsTls = false;                    /* step 8: start_tls after a proxy CONNECT 200 */
@@ -75,7 +74,6 @@ struct PendingConnect {
     std::string destSni;                      /* step 8 */
     char key[24] = {};
     std::string protocols;
-    CompressOptions wanted = DISABLED;
     void *user = nullptr;
     us_connect_request_t *request_ = nullptr;
     bool wantsTls = false;                     /* step 8 */
@@ -213,18 +211,15 @@ private:
     /* Adopt the freshly-validated handshake socket into the frame context, mirror of HttpResponse::upgrade
      * (:295-341). Returns the (possibly relocated) socket. */
     static us_socket_t *adoptToFrame(us_socket_t *s, HandshakeData<SSL> *hd,
-            WebSocketClientContextData<SSL, USERDATA> *ctxData, bool perMessageDeflate,
-            CompressOptions compressOptions, std::string_view trailing) {
+            WebSocketClientContextData<SSL, USERDATA> *ctxData, std::string_view trailing) {
 
         WebSocketContext<SSL, false, USERDATA> *frameContext = ctxData->frameContext;
         auto *frameCtxData = (WebSocketContextData<SSL, false, USERDATA> *)
             us_socket_context_ext(SSL, (us_socket_context_t *) frameContext);
 
         /* Copy the bytes that trailed the header terminator before HandshakeData (and its response
-         * buffer) are destroyed by the adoption. PerMessageDeflate::inflate temporarily writes a 4-byte
-         * deflate trailer one past the end of its input (and restores it), relying on the loop recv
-         * buffer's slack; the server path feeds recv_buf directly, but here the trailing frame bytes are
-         * copied out, so pad the buffer with 4 bytes of real slack to keep that write in bounds. */
+         * buffer) are destroyed by the adoption. The server path feeds recv_buf directly, which has slack
+         * past its end, so give the copy 4 bytes of slack too. */
         size_t remainderLength = trailing.length();
         std::vector<char> remainder(remainderLength + 4);
         if (remainderLength) {
@@ -252,7 +247,7 @@ private:
             (us_socket_context_t *) frameContext, s, sizeof(WebSocketData<false>) + sizeof(USERDATA));
 
         /* init(): placement-new the frame-phase WebSocketData (identical to WebSocket::init). */
-        new (us_socket_ext(SSL, (us_socket_t *) ws)) WebSocketData<false>(perMessageDeflate, compressOptions, std::move(asyncSocketData));
+        new (us_socket_ext(SSL, (us_socket_t *) ws)) WebSocketData<false>(false, DISABLED, std::move(asyncSocketData));
 
         /* Arm maxLifetime + idleTimeout from the frame context settings. */
         us_socket_long_timeout(SSL, (us_socket_t *) ws, frameCtxData->maxLifetime);
@@ -306,7 +301,6 @@ private:
         std::string protocols = std::move(hd->protocols);
         char key[24];
         memcpy(key, hd->key, sizeof(key));
-        CompressOptions wanted = hd->wanted;
         void *user = hd->user;
         us_connect_request_t *request_ = hd->request_;
         std::string carriedWrite = std::move(hd->buffer.buffer);
@@ -347,7 +341,6 @@ private:
         nhd->destSni = std::move(destSni);
         memcpy(nhd->key, key, sizeof(key));
         nhd->protocols = std::move(protocols);
-        nhd->wanted = wanted;
         nhd->user = user;
         nhd->request_ = request_;
         nhd->wantsTls = true;
@@ -403,7 +396,6 @@ private:
             hd->destSni = std::move(ctxData->pending.destSni);
             memcpy(hd->key, ctxData->pending.key, sizeof(hd->key));
             hd->protocols = std::move(ctxData->pending.protocols);
-            hd->wanted = ctxData->pending.wanted;
             hd->user = ctxData->pending.user;
             hd->request_ = ctxData->pending.request_;
             hd->wantsTls = ctxData->pending.wantsTls;
@@ -523,15 +515,15 @@ private:
                 return us_socket_close(SSL, s, 0, nullptr);
             }
 
-            auto comp = WebSocketClientHandshake::acceptCompressionResponse(hd->wanted, extensions);
-            if (!comp.ok) {
-                emitFailed(ctxData, "HANDSHAKE_INVALID", 0, "invalid compression response", nullptr);
+            /* We offer no extensions, so the server may not turn one on (RFC 6455 4.1). */
+            if (extensions.length()) {
+                emitFailed(ctxData, "HANDSHAKE_INVALID", 0, "server enabled an extension that was not offered", nullptr);
                 return us_socket_close(SSL, s, 0, nullptr);
             }
 
             /* Success: adopt into the frame context and feed any trailing frame bytes. */
             std::string_view trailing(hd->response.data() + head.headerBytes, hd->response.length() - head.headerBytes);
-            return adoptToFrame(s, hd, ctxData, comp.compression, comp.options, trailing);
+            return adoptToFrame(s, hd, ctxData, trailing);
         });
 
         /* on_connect_error: DNS / TCP connect failure. The request has already freed itself (spec A.3a). */

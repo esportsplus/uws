@@ -769,6 +769,12 @@ private:
     }
 
 public:
+    /* Whether the last request was read in full and nothing of a next one has arrived. Not yet up to date
+     * inside the request and data handlers. */
+    bool isBetweenRequests() {
+        return !remainingStreamingBytes && !fallback.length();
+    }
+
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, size_t maxHeaderSize, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
         /* This resets BloomFilter by construction, but later we also reset it again.

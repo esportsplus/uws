@@ -1,4 +1,4 @@
-import { Client, SHARED_COMPRESSOR, type TemplatedClient } from '../../src/index';
+import { type TemplatedClient, WebSocketClient } from '../../src/index';
 
 
 const AGENT = 'uws-client';
@@ -8,10 +8,10 @@ const BASE = 'ws://127.0.0.1:9001';
 function getCaseCount(client: TemplatedClient): Promise<number> {
     return new Promise((resolve, reject) => {
         client.connect(`${BASE}/getCaseCount`, {
-            compression: SHARED_COMPRESSOR,
             idleTimeout: 0,
             maxBackpressure: 256 * 1024 * 1024,
             maxPayloadLength: 100 * 1024 * 1024,
+            reconnect: false,
             failed: reject,
             message: (_ws, message) => {
                 resolve(Number(Buffer.from(new Uint8Array(message)).toString()));
@@ -24,10 +24,10 @@ function getCaseCount(client: TemplatedClient): Promise<number> {
 function runCase(client: TemplatedClient, index: number): Promise<void> {
     return new Promise((resolve) => {
         client.connect(`${BASE}/runCase?case=${index}&agent=${AGENT}`, {
-            compression: SHARED_COMPRESSOR,
             idleTimeout: 0,
             maxBackpressure: 256 * 1024 * 1024,
             maxPayloadLength: 100 * 1024 * 1024,
+            reconnect: false,
             close: () => {
                 resolve();
             },
@@ -48,10 +48,10 @@ function runCase(client: TemplatedClient, index: number): Promise<void> {
 function updateReports(client: TemplatedClient): Promise<void> {
     return new Promise((resolve, reject) => {
         client.connect(`${BASE}/updateReports?agent=${AGENT}`, {
-            compression: SHARED_COMPRESSOR,
             idleTimeout: 0,
             maxBackpressure: 256 * 1024 * 1024,
             maxPayloadLength: 100 * 1024 * 1024,
+            reconnect: false,
             close: () => {
                 resolve();
             },
@@ -62,7 +62,7 @@ function updateReports(client: TemplatedClient): Promise<void> {
 
 
 async function main(): Promise<void> {
-    const client = Client();
+    const client = WebSocketClient();
     const count = await getCaseCount(client);
 
     console.log(`autobahn-client: ${count} cases`);

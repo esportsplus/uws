@@ -17,8 +17,6 @@
 #include <openssl/rand.h>
 
 #include "WebSocketHandshake.h"
-#include "WebSocketExtensions.h"
-#include "PerMessageDeflate.h"
 
 namespace uWS {
 
@@ -128,7 +126,7 @@ struct WebSocketClientHandshake {
      * (ClientApp::connect rejects reserved names and CR/LF). defaultPort omits the ":port" from Host. */
     static std::string buildUpgradeRequest(std::string_view host, int port, bool defaultPort,
             std::string_view target, const char key[24], std::string_view protocolsCsv,
-            CompressOptions wanted, const std::vector<std::pair<std::string, std::string>> &userHeaders) {
+            const std::vector<std::pair<std::string, std::string>> &userHeaders) {
 
         std::string req;
         req.reserve(256);
@@ -164,37 +162,6 @@ struct WebSocketClientHandshake {
         if (protocolsCsv.length()) {
             req += "Sec-WebSocket-Protocol: ";
             req += protocolsCsv;
-            req += "\r\n";
-        }
-
-        /* permessage-deflate offer, derived from behavior.compression with the same bit unpacking as
-         * HttpResponse.h:254-261. server_* describe the peer's compressor (our inflation window),
-         * client_* describe our compressor (our deflation window). */
-        if (wanted != DISABLED) {
-            int wantedInflationWindow = 0;
-            if ((wanted & CompressOptions::_DECOMPRESSOR_MASK) != CompressOptions::SHARED_DECOMPRESSOR) {
-                wantedInflationWindow = (wanted & CompressOptions::_DECOMPRESSOR_MASK) >> 8;
-            }
-            int wantedCompressionWindow = (wanted & CompressOptions::_COMPRESSOR_MASK) >> 4;
-
-            req += "Sec-WebSocket-Extensions: permessage-deflate";
-            if (wantedInflationWindow == 0) {
-                /* Shared decompressor: ask the server to reset its compressor each message so we can
-                 * inflate without keeping a per-connection sliding window. */
-                req += "; server_no_context_takeover";
-            } else if (wantedInflationWindow < 15) {
-                req += "; server_max_window_bits=";
-                req += std::to_string(wantedInflationWindow);
-            }
-            if (wantedCompressionWindow == 0) {
-                req += "; client_no_context_takeover";
-            } else if (wantedCompressionWindow < 15) {
-                req += "; client_max_window_bits=";
-                req += std::to_string(wantedCompressionWindow);
-            } else {
-                /* Full window but still advertise that we understand the parameter. */
-                req += "; client_max_window_bits";
-            }
             req += "\r\n";
         }
 
@@ -382,114 +349,6 @@ struct WebSocketClientHandshake {
             }
         }
         return false;
-    }
-
-    /* --- client-side compression acceptance (mirror of negotiateCompression, spec A.3b) ---
-     * server_max_window_bits / server_no_context_takeover bound OUR inflation window; client_* bound OUR
-     * deflation window. Any parameter we did not offer, or an x-webkit-deflate-frame response, fails. */
-    struct CompressionResult {
-        bool ok = false;          /* false => fail the handshake */
-        bool compression = false; /* did we end up with permessage-deflate on */
-        CompressOptions options = DISABLED;
-    };
-
-    static CompressionResult acceptCompressionResponse(CompressOptions wanted, std::string_view ext) {
-        /* We offered nothing: the server must not answer with any deflate extension. */
-        if (wanted == DISABLED) {
-            if (ext.length()) {
-                ExtensionsParser ep(ext.data(), ext.length());
-                if (ep.perMessageDeflate || ep.xWebKitDeflateFrame) {
-                    return {false, false, DISABLED};
-                }
-            }
-            return {true, false, DISABLED};
-        }
-
-        /* We offered permessage-deflate but the server declined (no extensions header). */
-        if (!ext.length()) {
-            return {true, false, DISABLED};
-        }
-
-        ExtensionsParser ep(ext.data(), ext.length());
-        if (ep.xWebKitDeflateFrame) {
-            return {false, false, DISABLED};
-        }
-        if (!ep.perMessageDeflate) {
-            /* Server returned some other/garbage extension we never offered. */
-            return {false, false, DISABLED};
-        }
-
-        int wantedInflationWindow = 0;
-        if ((wanted & CompressOptions::_DECOMPRESSOR_MASK) != CompressOptions::SHARED_DECOMPRESSOR) {
-            wantedInflationWindow = (wanted & CompressOptions::_DECOMPRESSOR_MASK) >> 8;
-        }
-        int wantedCompressionWindow = (wanted & CompressOptions::_COMPRESSOR_MASK) >> 4;
-
-        bool offeredServerMaxBits = (wantedInflationWindow > 0 && wantedInflationWindow < 15);
-        bool offeredClientMaxBits = (wantedCompressionWindow > 0);
-
-        int inflationWindow = wantedInflationWindow;      /* 0 => shared decompressor */
-        int compressionWindow = wantedCompressionWindow;  /* 0 => shared compressor */
-
-        /* server_* bound our inflation. Per RFC 7692 the server MAY send *_no_context_takeover in the
-         * response regardless of what we offered; it only reduces the state each side keeps, so always
-         * honor it rather than treating it as an unoffered parameter. */
-        if (ep.serverNoContextTakeover) {
-            inflationWindow = 0;
-        }
-        if (ep.serverMaxWindowBits) {
-            if (!offeredServerMaxBits) {
-                return {false, false, DISABLED};
-            }
-            if (ep.serverMaxWindowBits != 1) { /* value present */
-                if (ep.serverMaxWindowBits > wantedInflationWindow) {
-                    return {false, false, DISABLED};
-                }
-                inflationWindow = ep.serverMaxWindowBits;
-            }
-        }
-
-        /* client_* bound our deflation. client_no_context_takeover in the response is likewise always
-         * valid (RFC 7692): the server is instructing us to reset our compressor per message. */
-        if (ep.clientNoContextTakeover) {
-            compressionWindow = 0;
-        }
-        if (ep.clientMaxWindowBits) {
-            if (!offeredClientMaxBits) {
-                return {false, false, DISABLED};
-            }
-            if (ep.clientMaxWindowBits != 1) {
-                int upper = wantedCompressionWindow ? wantedCompressionWindow : 15;
-                if (ep.clientMaxWindowBits > upper) {
-                    return {false, false, DISABLED};
-                }
-                compressionWindow = ep.clientMaxWindowBits;
-            }
-        }
-
-        /* Sanity (same shape as negotiateCompression's final check). */
-        if ((compressionWindow && compressionWindow < 8) || compressionWindow > 15 ||
-            (inflationWindow && inflationWindow < 8) || inflationWindow > 15) {
-            return {false, false, DISABLED};
-        }
-
-        /* Map negotiated windows to CompressOptions exactly like HttpResponse::upgrade (:271-289). */
-        CompressOptions options;
-        if (compressionWindow == 0) {
-            options = CompressOptions::SHARED_COMPRESSOR;
-        } else {
-            options = (CompressOptions) ((uint32_t) (compressionWindow << 4) | (uint32_t) (compressionWindow - 7));
-            if ((wanted & CompressOptions::_COMPRESSOR_MASK) == DEDICATED_COMPRESSOR_3KB) {
-                options = DEDICATED_COMPRESSOR_3KB;
-            }
-        }
-        if (inflationWindow == 0) {
-            options = (CompressOptions) (options | CompressOptions::SHARED_DECOMPRESSOR);
-        } else {
-            options = (CompressOptions) (options | (inflationWindow << 8));
-        }
-
-        return {true, true, options};
     }
 };
 

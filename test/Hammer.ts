@@ -129,7 +129,7 @@ App({
     key_file_name: '.tmp/key.pem',
     passphrase: '1234'
 }).ws('/*', {
-    compression: 0,
+    compression: false,
     idleTimeout: 100,
     maxPayloadLength: maxPayloadSize / 2,
     open: (ws) => {

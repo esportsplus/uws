@@ -63,7 +63,7 @@ struct PerContextData {
     UniquePersistent<Object> wsTemplate[2];         // server ws objects; 0 = non-SSL, 1 = SSL
     UniquePersistent<Object> clientWsTemplate[2];   // outbound client ws objects; 0 = non-SSL, 1 = SSL
     UniquePersistent<FunctionTemplate> appTemplate[2]; // 0 = App, 1 = SSLApp
-    UniquePersistent<FunctionTemplate> clientAppTemplate[2]; // 0 = Client, 1 = SSLClient
+    UniquePersistent<FunctionTemplate> clientAppTemplate[2]; // 0 = WebSocketClient, 1 = SSLWebSocketClient
 
     /* We hold all apps until free */
     std::vector<std::unique_ptr<uWS::App>> apps;
@@ -79,10 +79,16 @@ static constexpr int getAppTypeIndex() {
     return std::is_same<APP, uWS::SSLApp>::value;
 }
 
-/* Index into the client template/app arrays: 0 = Client (ws), 1 = SSLClient (wss). */
+/* Index into the client template/app arrays: 0 = WebSocketClient (ws), 1 = SSLWebSocketClient (wss). */
 template <class CLIENTAPP>
 static constexpr int getClientAppTypeIndex() {
     return std::is_same<CLIENTAPP, uWS::SSLClientApp>::value;
+}
+
+/* Resolves the optional compress argument of publish. A publish is compressed once for all subscribers, so by
+ * default we compress text big enough to benefit. Binary is often compressed already. */
+static inline bool shouldCompressPublish(Isolate *isolate, const Local<Value> &compress, bool isBinary, size_t length) {
+    return compress->IsUndefined() ? !isBinary && length >= 1024 : compress->BooleanValue(isolate);
 }
 
 static inline bool missingArguments(int length, const FunctionCallbackInfo<Value> &args) {

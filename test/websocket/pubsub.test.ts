@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { App, DEDICATED_COMPRESSOR_4KB, SHARED_COMPRESSOR } from '../../src/index';
+import { App } from '../../src/index';
 import { boundedMap, closed, connect, listen, message, sleep, text } from '../harness';
 import type { TemplatedApp, WebSocket as UwsWebSocket } from '../../src/index';
 import type { Server } from '../harness';
@@ -146,6 +146,8 @@ function buildDrainApp(dropped: (ws: UwsWebSocket<unknown>, subscribers: UwsWebS
     });
 
     built.ws('/drain', {
+        // Compressed, these repetitive payloads would never fill the backpressure limit.
+        compression: false,
         dropped: (ws) => {
             dropped(ws, subscribers);
         },
@@ -189,6 +191,36 @@ async function backpressure(ws: WebSocket): Promise<void> {
     socketOf(ws).pause();
     ws.send('fill');
     await sleep(100);
+}
+
+/** Resolves with whether each of the next count unmasked frames is compressed (RSV1). */
+function frames(ws: WebSocket, count: number): Promise<boolean[]> {
+    let buffer = Buffer.alloc(0),
+        compressed: boolean[] = [];
+
+    return new Promise((resolve) => {
+        (ws as unknown as { _socket: NodeJS.ReadableStream })._socket.on('data', (chunk) => {
+            buffer = Buffer.concat([buffer, chunk as Buffer]);
+
+            while (buffer.length >= 10 || (buffer.length >= 2 && (buffer[1] & 0x7f) < 126)) {
+                let length = buffer[1] & 0x7f,
+                    header = length < 126 ? 2 : length === 126 ? 4 : 10;
+
+                length = header === 2 ? length : header === 4 ? buffer.readUInt16BE(2) : Number(buffer.readBigUInt64BE(2));
+
+                if (buffer.length < header + length) {
+                    return;
+                }
+
+                compressed.push((buffer[0] & 0x40) !== 0);
+                buffer = buffer.subarray(header + length);
+
+                if (compressed.length === count) {
+                    resolve(compressed);
+                }
+            }
+        });
+    });
 }
 
 function bytesRead(ws: WebSocket): number {
@@ -621,6 +653,7 @@ describe('publishing', () => {
             };
 
         slowApp.ws('/slow', {
+            compression: false,
             maxBackpressure: 32 * 1024 * 1024,
             open: (ws) => {
                 ws.subscribe('clock_feed');
@@ -1060,7 +1093,7 @@ describe('compressed publishing', () => {
         messages = ['short', json, `${json}!`, 'b'.repeat(40000), `${'b'.repeat(40000)}!`, '', 'é€😀'.repeat(400), json, 'c'.repeat(40000), 'last'];
 
     it('delivers each message intact, in order and only to subscribers of its topic', async () => {
-        let behavior = (compression: number) => ({
+        let behavior = (compression: boolean) => ({
                 compression,
                 maxBackpressure: 0,
                 message: (ws: UwsWebSocket<unknown>, data: ArrayBuffer) => {
@@ -1081,21 +1114,21 @@ describe('compressed publishing', () => {
                     publisher.publish('other', 'end');
                 }
             }),
-            publisher = App().ws('/shared', behavior(SHARED_COMPRESSOR)).ws('/dedicated', behavior(DEDICATED_COMPRESSOR_4KB)).ws('/none', behavior(0)),
+            publisher = App().ws('/on', behavior(true)).ws('/off', behavior(false)),
             publishing = listen(publisher),
             url = publishing.url.replace('http', 'ws'),
             all = messages.flatMap((m, i) => [m, `plain:${i}`]).concat('end'),
             cases = [
-                { expected: all, path: 'shared', topic: 'room' },
-                { expected: all, path: 'shared', topic: 'room' },
-                { expected: all, path: 'dedicated', topic: 'room' },
-                { expected: all, path: 'none', topic: 'room' },
-                { expected: all, path: 'shared', perMessageDeflate: false, topic: 'room' },
-                { expected: messages.map((m) => `other:${m}`).concat('end'), path: 'shared', topic: 'other' },
+                { expected: all, path: 'on', topic: 'room' },
+                { expected: all, path: 'on', topic: 'room' },
+                { expected: all, path: 'on', topic: 'room' },
+                { expected: all, path: 'off', topic: 'room' },
+                { expected: all, path: 'on', perMessageDeflate: false, topic: 'room' },
+                { expected: messages.map((m) => `other:${m}`).concat('end'), path: 'on', topic: 'other' },
                 // The sender is subscribed but must not receive what it published itself.
-                { expected: messages.map((_, i) => `plain:${i}`).concat('end'), path: 'shared', topic: 'room' },
+                { expected: messages.map((_, i) => `plain:${i}`).concat('end'), path: 'on', topic: 'room' },
                 // Not subscribed to anything.
-                { expected: [], path: 'shared', topic: '' }
+                { expected: [], path: 'on', topic: '' }
             ],
             clients = await Promise.all(cases.map(({ path, perMessageDeflate = true }) => connect(`${url}/${path}`, { perMessageDeflate })));
 
@@ -1118,8 +1151,8 @@ describe('compressed publishing', () => {
 
             expect(wire[7]).toBe(0);
             expect(wire[0]).toBe(wire[1]);
+            expect(wire[0]).toBe(wire[2]);
             expect(wire[0]).toBeLessThan(wire[3] / 10);
-            expect(wire[2]).toBeLessThan(wire[3] / 10);
             expect(wire[4]).toBe(wire[3]);
         }
         finally {
@@ -1128,12 +1161,79 @@ describe('compressed publishing', () => {
         }
     });
 
+    it('compresses published text of at least 1 KB unless told otherwise, and sends only on request', async () => {
+        let binary = Buffer.alloc(4096, 1),
+            sends: [data: Buffer | string, compress: boolean | undefined, expected: boolean][] = [
+                ['x'.repeat(4096), undefined, false],
+                ['x'.repeat(4096), true, true]
+            ],
+            publishes: [data: Buffer | string, compress: boolean | undefined, expected: boolean][] = [
+                ['x'.repeat(1023), undefined, false],
+                ['x'.repeat(1024), undefined, true],
+                // The limit is in bytes, not characters.
+                ['é'.repeat(511), undefined, false],
+                ['é'.repeat(512), undefined, true],
+                ['x'.repeat(40000), undefined, true],
+                [binary, undefined, false],
+                [Buffer.alloc(40000, 1), undefined, false],
+                ['x'.repeat(10), true, true],
+                [binary, true, true],
+                ['x'.repeat(4096), false, false],
+                ['x'.repeat(40000), false, false]
+            ],
+            auto = App().ws('/*', {
+                maxBackpressure: 0,
+                message: (ws, data) => {
+                    if (text(data) === 'subscribe') {
+                        ws.subscribe('room');
+                        ws.send('subscribed');
+                        return;
+                    }
+
+                    for (let [data, compress] of publishes) {
+                        let isBinary = typeof data !== 'string';
+
+                        // Leave the argument out rather than pass undefined for the plain call.
+                        if (compress === undefined) { auto.publish('room', data, isBinary); }
+                        else { auto.publish('room', data, isBinary, compress); }
+                        ws.publish('room', data, isBinary, compress);
+                    }
+                    for (let [data, compress] of sends) { ws.send(data, false, compress); }
+                },
+                // A socket can only publish while it is subscribed to something.
+                open: (ws) => { ws.subscribe('unused'); }
+            }),
+            autoServer = listen(auto),
+            url = autoServer.url.replace('http', 'ws'),
+            [subscriber, sender] = await Promise.all([connect(url), connect(url)]);
+
+        try {
+            subscriber.send('subscribe');
+            await message(subscriber);
+
+            let published = frames(subscriber, publishes.length * 2),
+                sent = frames(sender, sends.length);
+
+            sender.send('go');
+            expect(await bounded(published, 'published frames')).toEqual(publishes.flatMap(([, , expected]) => [expected, expected]));
+            expect(await bounded(sent, 'sent frames')).toEqual(sends.map(([, , expected]) => expected));
+
+            for (let [data] of publishes.flatMap((publish) => [publish, publish])) {
+                expect((await message(subscriber)).data.equals(Buffer.from(data as string))).toBe(true);
+            }
+        }
+        finally {
+            subscriber.terminate();
+            sender.terminate();
+            autoServer.close();
+        }
+    });
+
     it.each([['small', json], ['big', 'b'.repeat(40000)]])('hands dropped the original %s message', async (_name, payload) => {
         let dropped: string[] = [],
             filled = 0,
             published: boolean[] = [],
             dropping = App().ws('/*', {
-                compression: SHARED_COMPRESSOR,
                 dropped: (_ws, data) => { dropped.push(text(data)); },
                 maxBackpressure: 1024 * 1024,
                 message: (ws, data) => {

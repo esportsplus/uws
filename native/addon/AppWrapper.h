@@ -5,10 +5,10 @@ using namespace v8;
 
 thread_local int insideRouteDispatch = 0;
 
-/* Installs the shared WebSocket handler lambdas (open, message, dropped, drain, subscription,
- * ping, pong, close) onto `behavior` from already-read persistent callbacks. Shared by the
+/* Installs the shared WebSocket handler lambdas (open, message, dropped, drain, ping, pong,
+ * close) onto `behavior` from already-read persistent callbacks. Shared by the
  * server App.ws path and the outbound client connect path so the handler contract cannot drift.
- * The `upgrade` handler is server-only and bound by the caller. `wsTemplate` is the per-context
+ * The `upgrade` and `subscription` handlers are server-only and bound by the caller. `wsTemplate` is the per-context
  * template used to clone the JS WebSocket object in the open handler (server: wsTemplate[SSL],
  * client: clientWsTemplate[SSL]). */
 template <typename Behavior>
@@ -20,8 +20,7 @@ void bindWebSocketBehavior(Isolate *isolate, PerContextData *perContextData,
     UniquePersistent<Function> closePf,
     UniquePersistent<Function> droppedPf,
     UniquePersistent<Function> pingPf,
-    UniquePersistent<Function> pongPf,
-    UniquePersistent<Function> subscriptionPf) {
+    UniquePersistent<Function> pongPf) {
 
     /* Open handler is NOT optional for the wrapper */
     behavior.open = [openPf = std::move(openPf), perContextData, wsTemplate](auto *ws) {
@@ -101,20 +100,6 @@ void bindWebSocketBehavior(Isolate *isolate, PerContextData *perContextData,
             Local<Value> argv[1] = {Local<Object>::New(isolate, perSocketData->socketPf)
                                     };
             CallJS(isolate, Local<Function>::New(isolate, drainPf), 1, argv);
-        };
-    }
-
-    /* Subscription handler is always optional */
-    if (subscriptionPf != Undefined(isolate)) {
-        behavior.subscription = [subscriptionPf = std::move(subscriptionPf), isolate](auto *ws, std::string_view topic, int newCount, int oldCount) {
-            HandleScope hs(isolate);
-
-            Local<ArrayBuffer> topicArrayBuffer = ArrayBuffer_New(isolate, (void *) topic.data(), topic.length());
-            PerSocketData *perSocketData = (PerSocketData *) ws->getUserData();
-            Local<Value> argv[4] = {Local<Object>::New(isolate, perSocketData->socketPf), topicArrayBuffer, Integer::New(isolate, newCount), Integer::New(isolate, oldCount)};
-            CallJS(isolate, Local<Function>::New(isolate, subscriptionPf), 4, argv);
-
-            topicArrayBuffer->Detach();
         };
     }
 
@@ -227,6 +212,7 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
     /* This one is default constructed with defaults */
     typename APP::template WebSocketBehavior<PerSocketData> behavior = {};
+    behavior.compression = uWS::SHARED_COMPRESSOR;
 
     NativeString pattern(args.GetIsolate(), args[0]);
     if (pattern.isInvalid(args)) {
@@ -285,13 +271,11 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             behavior.sendPingsAutomatically = sendPingsAutomaticallyValue->BooleanValue(isolate);
         }
 
-        /* Compression or default, map from 0, 1, 2 to disabled, shared, dedicated. This is actually the enum */
+        /* Compression or default */
         Local<Value> compressionValue;
         if (!behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "compression", NewStringType::kNormal).ToLocalChecked()).ToLocal(&compressionValue)) { return; }
-        if (!compressionValue->IsUndefined()) {
-            int compression;
-            if (!requireInt32(args, compressionValue, &compression)) return;
-            behavior.compression = (uWS::CompressOptions) compression;
+        if (!compressionValue->IsUndefined() && !compressionValue->BooleanValue(isolate)) {
+            behavior.compression = uWS::DISABLED;
         }
 
         /* maxBackpressure or default */
@@ -352,7 +336,21 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
 
     bindWebSocketBehavior(isolate, perContextData, &perContextData->wsTemplate[getAppTypeIndex<APP>()], behavior,
         std::move(openPf), std::move(messagePf), std::move(drainPf), std::move(closePf),
-        std::move(droppedPf), std::move(pingPf), std::move(pongPf), std::move(subscriptionPf));
+        std::move(droppedPf), std::move(pingPf), std::move(pongPf));
+
+    /* Subscription handler is always optional */
+    if (subscriptionPf != Undefined(isolate)) {
+        behavior.subscription = [subscriptionPf = std::move(subscriptionPf), isolate](auto *ws, std::string_view topic, int newCount, int oldCount) {
+            HandleScope hs(isolate);
+
+            Local<ArrayBuffer> topicArrayBuffer = ArrayBuffer_New(isolate, (void *) topic.data(), topic.length());
+            PerSocketData *perSocketData = (PerSocketData *) ws->getUserData();
+            Local<Value> argv[4] = {Local<Object>::New(isolate, perSocketData->socketPf), topicArrayBuffer, Integer::New(isolate, newCount), Integer::New(isolate, oldCount)};
+            CallJS(isolate, Local<Function>::New(isolate, subscriptionPf), 4, argv);
+
+            topicArrayBuffer->Detach();
+        };
+    }
 
     app->template ws<PerSocketData>(std::string(pattern.getString()), std::move(behavior));
 
@@ -830,7 +828,8 @@ void uWS_App_publish(const FunctionCallbackInfo<Value> &args) {
         return;
     }
 
-    bool ok = app->publish(topic.getString(), message.getString(), args[2]->BooleanValue(isolate) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, args[3]->BooleanValue(isolate));
+    bool isBinary = args[2]->BooleanValue(isolate);
+    bool ok = app->publish(topic.getString(), message.getString(), isBinary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, shouldCompressPublish(isolate, args[3], isBinary, message.getString().length()));
 
     args.GetReturnValue().Set(Boolean::New(isolate, ok));
 }
@@ -861,7 +860,7 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
     uWS::SocketContextOptions options = {};
     thread_local std::string keyFileName, certFileName, passphrase, dhParamsFileName, caFileName, sslCiphers, caPem;
     /* Client contexts verify by default (SSL_VERIFY_PEER). Only consulted by openssl.c when client_mode
-     * is set (by the Client/SSLClient wrapper), so this is inert for server App()/SSLApp(). */
+     * is set (by the WebSocketClient/SSLWebSocketClient wrapper), so this is inert for server App()/SSLApp(). */
     options.reject_unauthorized = 1;
     if (args.Length() > index && !args[index]->IsUndefined() && !args[index]->IsNull()) {
 
@@ -1052,9 +1051,10 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         return;
     }
 
-    /* maxHeaderSize is not a SocketContextOptions field (the C ABI struct must not grow); read it
+    /* These are not SocketContextOptions fields (the C ABI struct must not grow); read them
      * here like ClientAppWrapper reads proxy. Reject out-of-range values instead of clamping. */
     size_t maxHeaderSize = uWS::DEFAULT_MAX_HEADER_SIZE;
+    int keepAliveTimeout = uWS::DEFAULT_KEEP_ALIVE_TIMEOUT_S;
     if (args.Length() > 0 && args[0]->IsObject()) {
         Local<Object> optionsObject = Local<Object>::Cast(args[0]);
         Local<Value> maxHeaderSizeValue;
@@ -1068,10 +1068,21 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
             }
             maxHeaderSize = (size_t) value;
         }
+
+        Local<Value> keepAliveTimeoutValue;
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "keepAliveTimeout", NewStringType::kNormal).ToLocalChecked()).ToLocal(&keepAliveTimeoutValue)) { return; }
+        if (!keepAliveTimeoutValue->IsUndefined()) {
+            if (!requireInt32(args, keepAliveTimeoutValue, &keepAliveTimeout)) { return; }
+            /* Timers have a resolution of 4 seconds and wrap around at 960 */
+            if (keepAliveTimeout < 8 || keepAliveTimeout > 960) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "uWS: keepAliveTimeout must be between 8 and 960 seconds", NewStringType::kNormal).ToLocalChecked())));
+                return;
+            }
+        }
     }
 
     /* uSockets copies strings here */
-    APP *app = new APP(options, maxHeaderSize);
+    APP *app = new APP(options, maxHeaderSize, (unsigned int) keepAliveTimeout);
 
     /* Throw if we failed to construct the app */
     if (app->constructorFailed()) {

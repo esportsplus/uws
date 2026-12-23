@@ -11,6 +11,8 @@ namespace uWS {
 template<bool> struct HttpResponse;
 struct HttpRequest;
 
+static const unsigned int DEFAULT_KEEP_ALIVE_TIMEOUT_S = 10;
+
 template <bool SSL>
 struct alignas(16) HttpContextData {
     template <bool> friend struct HttpContext;
@@ -35,6 +37,8 @@ private:
     bool isParsingHttp = false;
     /* Per-app request header byte cap; set once by TemplatedApp at construction. */
     size_t maxHeaderSize = DEFAULT_MAX_HEADER_SIZE;
+    /* Seconds a connection may wait for its next request; set once by TemplatedApp at construction. */
+    unsigned int keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_S;
 };
 
 }

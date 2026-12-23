@@ -1,5 +1,5 @@
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { Client } from '../../src/index';
+import { WebSocketClient } from '../../src/index';
 import { report, spawn, start } from '../harness';
 import type { Options, WorkerData } from '../harness';
 
@@ -15,7 +15,7 @@ type Result = {
 function client(data: WorkerData): void {
     let count = 0,
         payload = Buffer.alloc(data.size, 1),
-        client = Client();
+        client = WebSocketClient();
 
     for (let i = 0; i < data.connections; i++) {
         client.connect(`ws://127.0.0.1:${data.port}/`, {

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { constants, deflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { App, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, DEDICATED_DECOMPRESSOR, SHARED_COMPRESSOR, SSLApp } from '../../src/index';
+import { App, SSLApp } from '../../src/index';
 import { closed, connect, handshake, listen, loopback, message, raw, sleep, text } from '../harness';
 import type { TemplatedApp, WebSocket as UwsWebSocket } from '../../src/index';
 import type { Server } from '../harness';
@@ -176,27 +176,18 @@ function build(): TemplatedApp {
             }, 50);
         }
     });
-    app.ws('/shared', {
-        compression: SHARED_COMPRESSOR,
-        message: (ws, data, isBinary) => {
-            ws.send(data, isBinary, true);
-        }
-    });
-    app.ws('/dedicated', {
-        compression: DEDICATED_COMPRESSOR,
+    app.ws('/compressed', {
         message: (ws, data, isBinary) => {
             ws.send(data, isBinary, true);
         }
     });
     app.ws('/bomb', {
-        compression: DEDICATED_DECOMPRESSOR,
         maxPayloadLength: 16 * 1024,
         close: (_ws, code, reason) => {
             events.push(`bomb:${code}:${text(reason)}`);
         }
     });
     app.ws('/compress-edge', {
-        compression: DEDICATED_COMPRESSOR,
         message: (ws) => {
             captured.emptyCompressed = ws.send('', false, true);
             // ping has no compression flag; control frames stay uncompressed.
@@ -869,7 +860,7 @@ describe('closing', () => {
     });
 
     it('closes oversized messages with 1006', async () => {
-        let ws = await connect(`${server.url}/small`),
+        let ws = await connect(`${server.url}/small`, { perMessageDeflate: false }),
             done = closed(ws);
 
         ws.send(Buffer.alloc(2048));
@@ -1018,8 +1009,8 @@ describe.skipIf(!process.env.UWS_SLOW_TESTS).concurrent('long WebSocket timeouts
 });
 
 describe('compression', () => {
-    it('negotiates the shared compressor', async () => {
-        let { headers, ws } = await handshake(`${server.url}/shared`, { perMessageDeflate: true }),
+    it('negotiates compression by default', async () => {
+        let { headers, ws } = await handshake(`${server.url}/compressed`, { perMessageDeflate: true }),
             payload = 'x'.repeat(10000),
             reply = message(ws);
 
@@ -1030,56 +1021,31 @@ describe('compression', () => {
         ws.close();
     });
 
-    it('negotiates the dedicated compressor', async () => {
-        let { headers, ws } = await handshake(`${server.url}/dedicated`, { perMessageDeflate: true }),
-            payload = Buffer.alloc(10000, 3),
-            reply = message(ws);
-
-        expect(headers['sec-websocket-extensions']).toBe('permessage-deflate; client_no_context_takeover');
-        ws.send(payload);
-
-        let received = await reply;
-
-        expect(received.isBinary).toBe(true);
-        expect(received.data.equals(payload)).toBe(true);
-        ws.close();
-    });
-
-    // The block repeats at a distance only windows larger than the 3 KB compressor's 512 bytes can reach.
-    it.each([
-        ['256 KB', DEDICATED_COMPRESSOR, true, 'permessage-deflate; client_no_context_takeover'],
-        ['32 KB', DEDICATED_COMPRESSOR_32KB, true, 'permessage-deflate; client_no_context_takeover; server_max_window_bits=12'],
-        ['3 KB', DEDICATED_COMPRESSOR_3KB, false, 'permessage-deflate; client_no_context_takeover; server_max_window_bits=9']
-    ] as const)('compresses with the window of the configured %s compressor', async (_name, compression, reachesRepeats, extension) => {
-        let block = randomBytes(2048),
-            payload = Buffer.concat(Array.from({ length: 8 }, () => block)),
-            sized = listen(App().ws('/*', {
-                compression,
-                message: (ws) => { ws.send(payload, true, true); }
+    it('does not negotiate compression when a route turns it off', async () => {
+        let plain = listen(App().ws('/*', {
+                compression: false,
+                message: (ws, data) => { ws.send(data, false, true); }
             })),
-            { headers, ws } = await handshake(sized.url, { perMessageDeflate: true });
+            payload = 'x'.repeat(4096),
+            { headers, ws } = await handshake(plain.url, { perMessageDeflate: true });
 
         try {
             let before = socketOf(ws).bytesRead,
                 reply = message(ws);
 
-            expect(headers['sec-websocket-extensions']).toBe(extension);
-            ws.send('go');
-            expect((await bounded(reply, 'compressed reply')).data.equals(payload)).toBe(true);
-
-            let wire = socketOf(ws).bytesRead - before;
-
-            if (reachesRepeats) { expect(wire).toBeLessThan(block.length * 2); }
-            else { expect(wire).toBeGreaterThan(block.length * 7); }
+            expect(headers['sec-websocket-extensions']).toBeUndefined();
+            ws.send(payload);
+            expect((await bounded(reply, 'plain reply')).data.toString()).toBe(payload);
+            expect(socketOf(ws).bytesRead - before).toBeGreaterThan(payload.length);
         }
         finally {
             ws.terminate();
-            sized.close();
+            plain.close();
         }
     });
 
     it('skips compression when the client does not offer it', async () => {
-        let { headers, ws } = await handshake(`${server.url}/shared`, { perMessageDeflate: false }),
+        let { headers, ws } = await handshake(`${server.url}/compressed`, { perMessageDeflate: false }),
             reply = message(ws);
 
         expect(headers['sec-websocket-extensions']).toBeUndefined();
@@ -1096,6 +1062,7 @@ describe('compression', () => {
         ws.send(Buffer.alloc(1024 * 1024, 7), { compress: true });
 
         expect((await done).code).toBe(1006);
+        expect(events).toContain('bomb:1006:Received too big message, or other inflation error');
     });
 
     it('pins permessage-deflate extension negotiation edge cases', async () => {
@@ -1107,7 +1074,7 @@ describe('compression', () => {
             ['not an extension; = garbage', undefined]
         ] as const) {
             let response = await raw(server.port, [
-                    'GET /dedicated HTTP/1.1', 'Host: localhost', 'Connection: Upgrade',
+                    'GET /compressed HTTP/1.1', 'Host: localhost', 'Connection: Upgrade',
                     'Upgrade: websocket', 'Sec-WebSocket-Version: 13',
                     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
                     `Sec-WebSocket-Extensions: ${offer}`, '', ''
@@ -1355,7 +1322,6 @@ describe('backpressure', () => {
     it.skipIf(!process.env.UWS_SLOW_TESTS)('handles SSL backpressure and compression', async () => {
         let buffered = 0, drained: number | undefined, statuses: number[] = [],
             tlsServer = listen(SSLApp(TLS_OPTIONS).ws('/*', {
-                compression: DEDICATED_COMPRESSOR,
                 maxBackpressure: 1024,
                 maxPayloadLength: 16 * 1024 * 1024,
                 drain: (ws) => { drained = ws.getBufferedAmount(); },
@@ -1498,7 +1464,6 @@ describe('raw WebSocket frames', () => {
         ['64-bit', randomBytes(80000).toString('hex'), 14]
     ] as const)('accepts a compressed frame with a %s length split at every header byte', async (_name, payload, header) => {
         let echo = listen(App().ws('/*', {
-                compression: SHARED_COMPRESSOR,
                 maxPayloadLength: 1024 * 1024,
                 message: (ws, data, isBinary) => { ws.send(data, isBinary); }
             })),

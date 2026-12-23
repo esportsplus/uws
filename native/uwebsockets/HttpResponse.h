@@ -138,7 +138,8 @@ private:
             }
 
             /* tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write */
-            Super::timeout(HTTP_TIMEOUT_S);
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_KEEP_ALIVE;
+            armKeepAliveTimeout();
             return true;
         } else {
             /* Write content-length on first call */
@@ -179,8 +180,8 @@ private:
             /* Success is when we wrote the entire thing without any failures */
             bool success = written == data.length() && !failed;
 
-            /* If we are now at the end, start a timeout. Also start a timeout if we failed. */
-            if (!success || httpResponseData->offset == totalSize) {
+            /* Start a timeout if we failed. Reaching the end does so below. */
+            if (!success) {
                 Super::timeout(HTTP_TIMEOUT_S);
             }
 
@@ -190,6 +191,8 @@ private:
             /* Possibly need  to separate endWithoutBody and tryEnd with fake length into two separate calls with a boolean that explicitly marks isHeadOnly */
             if (httpResponseData->offset == totalSize || !data.length()) {
                 httpResponseData->markDone();
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_KEEP_ALIVE;
+                armKeepAliveTimeout();
 
                 /* We need to check if we should close this socket here now */
                 if (!Super::isCorked()) {
@@ -525,6 +528,14 @@ public:
 
     bool hasOnAborted() {
         return (bool) getHttpResponseData()->onAborted;
+    }
+
+    /* Arm the timeout of a connection that has been responded to. Waiting for the next request may take
+     * long, but the peer gets no more than usual to read the response or to finish sending a request. */
+    void armKeepAliveTimeout() {
+        auto *httpContextData = (HttpContextData<SSL> *) us_socket_context_ext(SSL, us_socket_context(SSL, (us_socket_t *) this));
+
+        Super::timeout(!Super::getBufferedAmount() && getHttpResponseData()->isBetweenRequests() ? httpContextData->keepAliveTimeout : HTTP_TIMEOUT_S);
     }
 
     /* Arm the idle timeout for a response whose handler returned without responding

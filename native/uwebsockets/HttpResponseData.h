@@ -81,7 +81,8 @@ private:
         HTTP_END_CALLED = 4, // used
         HTTP_RESPONSE_PENDING = 8, // used
         HTTP_CONNECTION_CLOSE = 16, // used
-        HTTP_METHOD_HEAD = 32 // used
+        HTTP_METHOD_HEAD = 32, // used
+        HTTP_KEEP_ALIVE = 64 // responded, waiting for the next request
     };
 
     /* Per socket event handlers */

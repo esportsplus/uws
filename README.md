@@ -100,12 +100,21 @@ This fork deliberately differs from uWebSockets.js v20.67.0 in a few API details
 - `getRemoteAddressAsText` and `getProxiedRemoteAddressAsText` return strings.
 - `res.collectBody` is available as a helper for collecting a request body.
 - The experimental cached `get` overload and the descriptor/child-app APIs have been removed.
+- WebSocket compression is on by default and `compression` is a boolean. The `SHARED_COMPRESSOR`, `DEDICATED_COMPRESSOR*` and other compression constants have been removed.
 
 See `src/types.ts` for the current API surface.
 
 ## Request header size
 
 `App()` and `SSLApp()` accept `maxHeaderSize`, the maximum size in bytes of one request's request line plus header block. It defaults to 16384 (Node's `--max-http-header-size` default) and is fixed at construction; requests over the limit are rejected with `431 Request Header Fields Too Large` and the connection is closed. A separate, fixed cap of 98 headers also returns `431` regardless of this value. `maxHeaderSize` is per app and is ignored when passed to `addServerName`, because SNI domains share the app's HTTP context. It supersedes the old `UWS_HTTP_MAX_HEADERS_SIZE` environment variable, which has been removed.
+
+## Keep-alive timeout
+
+`App()` and `SSLApp()` accept `keepAliveTimeout`, the seconds an HTTP connection may wait for its next request before it is closed: 8 to 960, 10 by default. It is per app and ignored when passed to `addServerName`.
+
+Behind Cloudflare, use `keepAliveTimeout: 920`. Cloudflare reuses a connection for up to 900 seconds after its last request, so staying open a little longer saves TLS handshakes and avoids closing a connection just as it is reused. Keep the default for servers that clients reach directly, as every idle connection costs memory.
+
+It only covers the time between requests. A new connection without a request, a request that arrives slowly and a response that is not being read still time out after 10 seconds.
 
 ## Strict request parsing
 
@@ -120,14 +129,26 @@ Anything ambiguous about where a request ends, or malformed in a way that proxie
 - **Chunked bodies:** a chunk size needs at least one hex digit, and size lines must end in CRLF. Chunk extensions are ignored, but cannot contain control characters other than tab, and are limited to 16 KB per request.
 - **Trailers** are discarded. They cannot contain NUL or a CR or LF outside a CRLF pair, and are limited to 16 KB. The last chunk is reported to `onData` once the trailers have been received.
 
+## WebSocket compression
+
+There is nothing to configure. Every route negotiates `permessage-deflate` with clients that offer it, using one compressor per thread and no compressor memory per connection.
+
+- **`publish`** compresses text of 1 KB or more, once for all subscribers. Smaller text and binary go out as they are.
+- **`send`** does not compress, because every send would pay for its own compression.
+- **Received messages** are compressed at the client's discretion. Browsers compress every message once compression is negotiated.
+
+There are two optional overrides. Pass `compress` to a single `publish` or `send`, for example `ws.send(snapshot, false, true)` for a large one-off message. Set `compression: false` on a route that receives very many small messages (inflating them costs about 2 µs each), or that puts user-controlled text next to a secret in one message, since the compressed size can then leak the secret.
+
+An outbound `WebSocketClient` never uses compression.
+
 ## Outbound WebSocket client
 
-This fork adds an outbound client role alongside the server. `Client` dials `ws://`, `SSLClient` dials `wss://`, and both hand back the same `WebSocket` handler contract as an inbound socket (`open`, `message`, `drain`, `close`, `ping`, `pong`, `dropped`, `subscription`, plus `send`/`end`/`close`/`subscribe`/`publish`). A connection that never reaches `open` is reported once through `failed` with a `ConnectError`.
+This fork adds an outbound client role alongside the server. `WebSocketClient` dials `ws://`, `SSLWebSocketClient` dials `wss://`, and both use the same handlers (`open`, `message`, `drain`, `close`, `ping`, `pong`, `dropped`) and socket methods (`send`, `end`, `close`, `cork` and so on) as an inbound socket. Pub/sub is for servers only: to pass a message on to your own users, call `app.publish` from the `message` handler. An attempt that never reaches `open` is reported through `failed` with a `ConnectError`.
 
 ```ts
-import { Client } from '@esportsplus/uws';
+import { WebSocketClient } from '@esportsplus/uws';
 
-const client = Client();
+const client = WebSocketClient();
 
 client.connect('ws://127.0.0.1:9001', {
     open: (ws) => { ws.send('hello'); },
@@ -136,13 +157,17 @@ client.connect('ws://127.0.0.1:9001', {
 });
 ```
 
-`SSLClient` verifies the server certificate and hostname by default; when neither `ca_file_name` nor `ca_pem` is supplied it defaults `ca_pem` to Node's default CA set, including `NODE_EXTRA_CA_CERTS` (and the system store when Node is configured to use it), so ordinary public `wss://` endpoints work with no configuration. Pass `rejectUnauthorized: false` (per connect) or `reject_unauthorized: false` (per client) for self-signed development servers. `connectTimeout` and `handshakeTimeout` are milliseconds (both default to 10000). `close()` is terminal, frees the client on the next loop tick, and makes `connect()`, `publish()` and `numSubscribers()` throw `CLIENT_CLOSED` immediately. Creating one Client/SSLClient per reconnect is supported, though reusing one long-lived client remains cheaper. Reconnect and backoff are the application's responsibility — see `storage/examples/`. See `ClientOptions`, `ConnectBehavior` and `ConnectError` in `src/types.ts`.
+A client connects again by itself after a drop or a failed attempt. It waits 250 ms at first and doubles that up to 30 seconds, less a random part so that many clients do not return at once. `open` runs again on every new connection, so send the server your subscriptions in there. It stops once your own code calls `ws.close()`, `ws.end()` or `client.close()`. There is no need to call `connect()` from `close` or `failed`, but it is safe: the same connection carries on with the URL and settings given, which is also how to switch to a backup server. Messages sent while disconnected are not queued. Pass `reconnect: false` for a one-off connection.
 
-An HTTP `CONNECT` proxy can be set per client (`Client({ proxy })`) or per connection (`connect(url, { proxy })`, which overrides the client default; pass `proxy: ''` to bypass it for one connection). The proxy URL is `http://[user:pass@]host:port` — `http://` only (no TLS to the proxy itself), port required; userinfo becomes a `Proxy-Authorization: Basic` header. For `wss://` through a proxy, TLS is negotiated end-to-end with the destination inside the tunnel, so certificate and hostname verification always target the destination, never the proxy. A `407` from the proxy surfaces as `failed` with `code: 'PROXY_AUTH'`; any other non-`200` CONNECT response as `code: 'PROXY_STATUS'`.
+Messages of up to 100 MB are accepted, where a server route takes 16 KB. Change that with `maxPayloadLength`.
 
-Connection-phase errors are delivered to `failed`; invalid URLs or headers, and `connect()` after `close()`, throw synchronously instead. Redirects are not followed. A 3xx WebSocket response arrives through `failed` with `code: 'HTTP_STATUS'` and its `headers.location`, so the caller can choose whether and how to reconnect.
+`SSLWebSocketClient` verifies the server certificate and hostname by default; when neither `ca_file_name` nor `ca_pem` is supplied it defaults `ca_pem` to Node's default CA set, including `NODE_EXTRA_CA_CERTS` (and the system store when Node is configured to use it), so ordinary public `wss://` endpoints work with no configuration. Pass `rejectUnauthorized: false` (per connect) or `reject_unauthorized: false` (per client) for self-signed development servers. `connectTimeout` and `handshakeTimeout` are milliseconds (both default to 10000). `close()` is terminal, frees the client on the next loop tick, and makes `connect()` throw `CLIENT_CLOSED` immediately. `storage/examples/ReconnectingClient.ts` passes messages from another server on to its own users. See `ClientOptions`, `ConnectBehavior` and `ConnectError` in `src/types.ts`.
 
-Windows/macOS client error codes are validated by CI, not locally. A `Client` may be used inside a `worker_thread`, but tearing the worker down mid-connect blocks its exit until the pending DNS lookup returns, bounded by the OS resolver timeout.
+An HTTP `CONNECT` proxy can be set per client (`WebSocketClient({ proxy })`) or per connection (`connect(url, { proxy })`, which overrides the client default; pass `proxy: ''` to bypass it for one connection). The proxy URL is `http://[user:pass@]host:port` — `http://` only (no TLS to the proxy itself), port required; userinfo becomes a `Proxy-Authorization: Basic` header. For `wss://` through a proxy, TLS is negotiated end-to-end with the destination inside the tunnel, so certificate and hostname verification always target the destination, never the proxy. A `407` from the proxy surfaces as `failed` with `code: 'PROXY_AUTH'`; any other non-`200` CONNECT response as `code: 'PROXY_STATUS'`.
+
+Connection-phase errors are delivered to `failed`; invalid URLs or headers, and `connect()` after `close()`, throw synchronously instead. Redirects are not followed. A 3xx WebSocket response arrives through `failed` with `code: 'HTTP_STATUS'` and its `headers.location`, so the caller can `client.close()` and connect elsewhere.
+
+Windows/macOS client error codes are validated by CI, not locally. A `WebSocketClient` may be used inside a `worker_thread`, but tearing the worker down mid-connect blocks its exit until the pending DNS lookup returns, bounded by the OS resolver timeout.
 
 ## CI and releases
 

@@ -267,8 +267,10 @@ public:
         }
 
         /* Make sure to unsubscribe from any pub/sub node at exit */
-        webSocketContextData->topicTree->freeSubscriber(webSocketData->subscriber);
-        webSocketData->subscriber = nullptr;
+        if (webSocketData->subscriber) {
+            webSocketContextData->topicTree->freeSubscriber(webSocketData->subscriber);
+            webSocketData->subscriber = nullptr;
+        }
 
         /* Emit close event */
         if (webSocketContextData->closeHandler) {

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { lookup } from 'node:dns/promises';
 import { createServer } from 'node:net';
-import { App, Client } from '../../src/index';
+import { App, WebSocketClient } from '../../src/index';
 import { dial, listen, startConnectProxy, text } from '../harness';
 
 
@@ -86,7 +86,7 @@ beforeAll(async () => {
 describe('outbound address fallback and IPv6', () => {
     it.skipIf(!ipv6Available)('opens and echoes over IPv6 loopback', async () => {
         let server = listen(build(), { host: '::1' }),
-            client = Client();
+            client = WebSocketClient();
 
         try {
             let dialed = dial(client, `ws://[::1]:${server.port}/echo`),
@@ -104,7 +104,7 @@ describe('outbound address fallback and IPv6', () => {
     });
 
     it.skipIf(!ipv6Available)('parses a bracketed IPv6 host with the default port', async () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         try {
             let error = await dial(client, 'ws://[::1]/', { connectTimeout: 1000 }).failed;
@@ -119,7 +119,7 @@ describe('outbound address fallback and IPv6', () => {
 
     it.skipIf(!localhostHasBothFamilies)('falls back from refused IPv6 localhost to IPv4', async () => {
         let server = listen(build(), { host: '127.0.0.1' }),
-            client = Client();
+            client = WebSocketClient();
 
         try {
             let dialed = dial(client, `ws://localhost:${server.port}/echo`, {
@@ -141,7 +141,7 @@ describe('outbound address fallback and IPv6', () => {
     });
 
     it.skipIf(!localhostHasBothFamilies)('reports the final refused address when fallback is exhausted', async () => {
-        let client = Client(),
+        let client = WebSocketClient(),
             port = await unusedPort();
 
         try {
@@ -157,7 +157,7 @@ describe('outbound address fallback and IPv6', () => {
     it.skipIf(!ipv6Available)('tunnels to an IPv6 destination through an HTTP CONNECT proxy', async () => {
         let server = listen(build(), { host: '::1' }),
             proxy = await startConnectProxy(),
-            client = Client({ proxy: proxy.url });
+            client = WebSocketClient({ proxy: proxy.url });
 
         try {
             let dialed = dial(client, `ws://[::1]:${server.port}/echo`),

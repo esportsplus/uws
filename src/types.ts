@@ -5,6 +5,10 @@ interface AppOptions {
     ca_file_name?: RecognizedString;
     cert_file_name?: RecognizedString;
     dh_params_file_name?: RecognizedString;
+    /** Seconds to keep an HTTP connection open while it waits for its next request, from 8 to 960. Defaults to 10.
+     * Behind Cloudflare use 920: it reuses a connection for up to 900 seconds, which saves a TLS handshake.
+     * New connections and slow or stalled requests still time out after 10 seconds. Unrelated to the idleTimeout of WebSocket routes. */
+    keepAliveTimeout?: number;
     key_file_name?: RecognizedString;
     /** Maximum size in bytes of one request's request line plus header block. Requests over the limit
      * are rejected with 431 and the connection is closed. Set once at construction. Defaults to 16384.
@@ -16,10 +20,10 @@ interface AppOptions {
     ssl_prefer_low_memory_usage?: boolean;
 }
 
-/** Options for Client / SSLClient. TLS fields apply to SSLClient only. */
+/** Options for WebSocketClient / SSLWebSocketClient. TLS fields apply to SSLWebSocketClient only. */
 interface ClientOptions {
     ca_file_name?: RecognizedString;
-    /** In-memory PEM CA bundle. Defaults to Node's default CA set, including NODE_EXTRA_CA_CERTS, for SSLClient when neither CA option is given. */
+    /** In-memory PEM CA bundle. Defaults to Node's default CA set, including NODE_EXTRA_CA_CERTS, for SSLWebSocketClient when neither CA option is given. */
     ca_pem?: RecognizedString;
     cert_file_name?: RecognizedString;
     key_file_name?: RecognizedString;
@@ -32,26 +36,73 @@ interface ClientOptions {
     ssl_prefer_low_memory_usage?: boolean;
 }
 
-/** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
-type CompressOptions = number;
+/** An outbound WebSocket connection that is valid from open to close event. Pub/sub and compression are for servers only, see WebSocket. */
+interface ClientWebSocket<UserData> {
+    /** Forcefully closes this WebSocket. Immediately calls the close handler. No WebSocket close message is sent. */
+    close(): void;
+    /** See HttpResponse.cork. Takes a function in which the socket is corked (packing many sends into one single syscall/SSL block) */
+    cork(cb: () => void): this;
+    /** Gracefully closes this WebSocket. Immediately calls the close handler.
+     * A WebSocket close message is sent with code and shortMessage.
+     */
+    end(code?: number, shortMessage?: RecognizedString): void;
+    /** Returns the bytes buffered in backpressure. This is similar to the bufferedAmount property in the browser counterpart. */
+    getBufferedAmount(): number;
+    /** Returns the remote IP address. Note that the returned IP is binary, not text. */
+    getRemoteAddress(): ArrayBuffer;
+    /** Returns the remote IP address as text. */
+    getRemoteAddressAsText(): string;
+    /** Returns the remote port number. */
+    getRemotePort(): number;
+    /** Returns the UserData object. */
+    getUserData(): UserData;
+    /** Sends a ping control message. Returns sendStatus similar to WebSocket.send (regarding backpressure). */
+    ping(message?: RecognizedString): number;
+    /** Sends a message. Returns 1 for success, 2 for dropped due to backpressure limit, and 0 for built up backpressure that will drain over time. */
+    send(message: RecognizedString, isBinary?: boolean): number;
+    /** Sends the first fragment of a fragmented message. Use for sending large messages in chunks. */
+    sendFirstFragment(message: RecognizedString, isBinary?: boolean): number;
+    /** Sends a middle fragment of a fragmented message. */
+    sendFragment(message: RecognizedString): number;
+    /** Sends the last fragment of a fragmented message. */
+    sendLastFragment(message: RecognizedString): number;
+}
 
-/** Settings and handlers for one outbound WebSocket. The handler contract is identical to WebSocketBehavior. */
-interface ConnectBehavior<UserData> extends Omit<WebSocketBehavior<UserData>, 'upgrade'> {
+/** Settings and handlers for one outbound WebSocket. The handlers work like those of WebSocketBehavior. */
+interface ConnectBehavior<UserData> extends Omit<WebSocketBehavior<UserData>, 'close' | 'compression' | 'drain' | 'dropped' | 'message' | 'open' | 'ping' | 'pong' | 'subscription' | 'upgrade'> {
+    /** Handler for close event, no matter if error, timeout or graceful close. You may not use WebSocket after this event. Unless your own code closed it, a new connection follows and calls open again. */
+    close?: (ws: ClientWebSocket<UserData>, code: number, message: ArrayBuffer) => void;
     /** Milliseconds for DNS + TCP connect to the destination. 0 disables. Defaults to 10000. */
     connectTimeout?: number;
-    /** Called at most once, instead of open, when the connection fails before the handshake completes. */
+    /** Handler for when WebSocket backpressure drains. Check ws.getBufferedAmount(). */
+    drain?: (ws: ClientWebSocket<UserData>) => void;
+    /** Handler for a dropped WebSocket message. Messages can be dropped due to specified backpressure settings. May end or close. */
+    dropped?: (ws: ClientWebSocket<UserData>, message: ArrayBuffer, isBinary: boolean) => void | Promise<void>;
+    /** Called instead of open when an attempt fails before the handshake completes. Another attempt follows, unless reconnect is false or this handler calls client.close(). */
     failed?: (error: ConnectError) => void;
     /** Milliseconds allowed after TCP connect for TLS and the HTTP 101 exchange. Defaults to 10000. */
     handshakeTimeout?: number;
     /** Extra request headers. Host, Upgrade, Connection and Sec-WebSocket-* are reserved and rejected. */
     headers?: Record<string, string>;
+    /** Maximum length of received message. If the server sends a message larger than this, the connection is closed. Defaults to 100 * 1024 * 1024. */
+    maxPayloadLength?: number;
+    /** Handler for a WebSocket message. Messages are given as ArrayBuffer no matter if they are binary or not. */
+    message?: (ws: ClientWebSocket<UserData>, message: ArrayBuffer, isBinary: boolean) => void | Promise<void>;
+    /** Handler for new WebSocket connection. WebSocket is valid from open to close, no errors. Called again, with a new WebSocket, after every reconnect, so request what you need from the server in here. */
+    open?: (ws: ClientWebSocket<UserData>) => void | Promise<void>;
+    /** Handler for received ping control message. Pong messages are automatically sent as per the standard. */
+    ping?: (ws: ClientWebSocket<UserData>, message: ArrayBuffer) => void;
+    /** Handler for received pong control message. */
+    pong?: (ws: ClientWebSocket<UserData>, message: ArrayBuffer) => void;
     /** Offered Sec-WebSocket-Protocol values in preference order. Values may not contain commas or CR/LF. */
     protocols?: string[];
     /** HTTP CONNECT proxy for this connection: http://[user:pass@]host:port. Overrides ClientOptions.proxy; '' disables it. */
     proxy?: string;
-    /** Per-connection override of reject_unauthorized (SSLClient only). */
+    /** Connects again after a drop or a failed attempt, waiting 250 ms at first and up to 30 s. Stops once your own code calls ws.close(), ws.end() or client.close(). Calling connect() from close or failed, or later from code they started, does not add a second connection: this one carries on with the url and settings given. The other settings are read again each time, so a getter can supply a fresh token. Defaults to true. */
+    reconnect?: boolean;
+    /** Per-connection override of reject_unauthorized (SSLWebSocketClient only). */
     rejectUnauthorized?: boolean;
-    /** SNI and verification hostname override (SSLClient only). Defaults to the URL host. */
+    /** SNI and verification hostname override (SSLWebSocketClient only). Defaults to the URL host. */
     servername?: string;
     /** Local IP literal to bind before connecting. A non-literal fails the connect. */
     sourceHost?: string;
@@ -183,7 +234,7 @@ type RecognizedString = string | ArrayBuffer | SharedArrayBuffer | ArrayBufferVi
 
 /** TemplatedApp is either an SSL or non-SSL app. See App for more info, read user manual. */
 interface TemplatedApp {
-    /** Adds a server name. Throws if the TLS options are invalid or the name already exists. `maxHeaderSize` in options is ignored: SNI domains share the app's HTTP context. */
+    /** Adds a server name. Throws if the TLS options are invalid or the name already exists. `maxHeaderSize` and `keepAliveTimeout` in options are ignored: SNI domains share the app's HTTP context. */
     addServerName(hostname: string, options: AppOptions): TemplatedApp;
     /** Registers an HTTP handler matching specified URL pattern on any HTTP method. */
     any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>): TemplatedApp;
@@ -221,7 +272,7 @@ interface TemplatedApp {
     patch(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>): TemplatedApp;
     /** Registers an HTTP POST handler matching specified URL pattern. */
     post(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>): TemplatedApp;
-    /** Publishes a message under an exact topic name, for all WebSockets under this app. Topic matching is exact; MQTT wildcards are not supported. See WebSocket.publish. */
+    /** Publishes a message under an exact topic name, for all WebSockets under this app. Topic matching is exact; MQTT wildcards are not supported. See WebSocket.publish, including for the default of compress. */
     publish(topic: RecognizedString, message: RecognizedString, isBinary?: boolean, compress?: boolean): boolean;
     /** Registers an HTTP PUT handler matching specified URL pattern. */
     put(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>): TemplatedApp;
@@ -233,16 +284,12 @@ interface TemplatedApp {
     ws<UserData>(pattern: RecognizedString, behavior: WebSocketBehavior<UserData>): TemplatedApp;
 }
 
-/** Outbound WebSocket client. Client dials ws://, SSLClient dials wss://. */
+/** Outbound WebSocket client. WebSocketClient dials ws://, SSLWebSocketClient dials wss://. */
 interface TemplatedClient {
-    /** Cancels pending connects and closes all open sockets synchronously, then frees the client on the next loop tick. A handshaking connect receives failed with ECONNRESET; resolving or connecting connects are cancelled silently; open sockets receive close. The client cannot be reused afterwards: connect(), publish() and numSubscribers() after close() throw CLIENT_CLOSED. Creating a Client/SSLClient per reconnect is supported, though reusing one long-lived client is cheaper. */
+    /** Cancels pending connects and reconnects, and closes all open sockets synchronously, then frees the client on the next loop tick. A handshaking connect receives failed with ECONNRESET; resolving or connecting connects are cancelled silently; open sockets receive close. The client cannot be reused afterwards: connect() after close() throws CLIENT_CLOSED. One long-lived client is cheaper than one per connection. */
     close(): TemplatedClient;
     /** Starts an outbound connection. Throws synchronously on an invalid URL, scheme or headers, or CLIENT_CLOSED after close(); all other failures arrive in behavior.failed. */
     connect<UserData>(url: RecognizedString, behavior: ConnectBehavior<UserData>): TemplatedClient;
-    /** Returns number of subscribers for this topic among this client's sockets. Throws CLIENT_CLOSED after close(). */
-    numSubscribers(topic: RecognizedString): number;
-    /** Publishes to all this client's sockets subscribed to topic. Throws CLIENT_CLOSED after close(). */
-    publish(topic: RecognizedString, message: RecognizedString, isBinary?: boolean, compress?: boolean): boolean;
 }
 
 /** Opaque native listen socket token, only used for the .listen() callback. */
@@ -257,35 +304,17 @@ interface us_socket {}
  * Used while upgrading a WebSocket manually. */
 interface us_socket_context_t {}
 
-/** A WebSocket connection that is valid from open to close event. */
-interface WebSocket<UserData> {
-    /** Forcefully closes this WebSocket. Immediately calls the close handler. No WebSocket close message is sent. */
-    close(): void;
-    /** See HttpResponse.cork. Takes a function in which the socket is corked (packing many sends into one single syscall/SSL block) */
-    cork(cb: () => void): WebSocket<UserData>;
-    /** Gracefully closes this WebSocket. Immediately calls the close handler.
-     * A WebSocket close message is sent with code and shortMessage.
-     */
-    end(code?: number, shortMessage?: RecognizedString): void;
-    /** Returns the bytes buffered in backpressure. This is similar to the bufferedAmount property in the browser counterpart. */
-    getBufferedAmount(): number;
-    /** Returns the remote IP address. Note that the returned IP is binary, not text. */
-    getRemoteAddress(): ArrayBuffer;
-    /** Returns the remote IP address as text. */
-    getRemoteAddressAsText(): string;
-    /** Returns the remote port number. */
-    getRemotePort(): number;
+/** A server-side WebSocket connection that is valid from open to close event. */
+interface WebSocket<UserData> extends ClientWebSocket<UserData> {
     /** Returns a list of topics this websocket is subscribed to. */
     getTopics(): string[];
-    /** Returns the UserData object. */
-    getUserData(): UserData;
     /** Returns whether this websocket is subscribed to topic. */
     isSubscribed(topic: RecognizedString): boolean;
-    /** Sends a ping control message. Returns sendStatus similar to WebSocket.send (regarding backpressure). */
-    ping(message?: RecognizedString): number;
-    /** Publishes a message under an exact topic name. Topic matching is exact; MQTT wildcards are not supported. Backpressure is managed according to maxBackpressure and closeOnBackpressureLimit settings. */
+    /** Publishes a message under an exact topic name. Topic matching is exact; MQTT wildcards are not supported. Backpressure is managed according to maxBackpressure and closeOnBackpressureLimit settings.
+     * A message is compressed once for all subscribers that negotiated compression. By default that is done for text of at least 1 KB; pass compress to decide yourself. */
     publish(topic: RecognizedString, message: RecognizedString, isBinary?: boolean, compress?: boolean): boolean;
-    /** Sends a message. Returns 1 for success, 2 for dropped due to backpressure limit, and 0 for built up backpressure that will drain over time. */
+    /** Sends a message. Returns 1 for success, 2 for dropped due to backpressure limit, and 0 for built up backpressure that will drain over time.
+     * Never compressed unless compress is true, as every send pays for its own compression. Worth it for a large one-off text message. */
     send(message: RecognizedString, isBinary?: boolean, compress?: boolean): number;
     /** Sends the first fragment of a fragmented message. Use for sending large messages in chunks. */
     sendFirstFragment(message: RecognizedString, isBinary?: boolean, compress?: boolean): number;
@@ -305,8 +334,10 @@ interface WebSocketBehavior<UserData> {
     closeOnBackpressureLimit?: boolean;
     /** Handler for close event, no matter if error, timeout or graceful close. You may not use WebSocket after this event. */
     close?: (ws: WebSocket<UserData>, code: number, message: ArrayBuffer) => void;
-    /** What permessage-deflate compression to use. Defaults to DISABLED. */
-    compression?: CompressOptions;
+    /** Negotiate permessage-deflate with clients that offer it. Defaults to true. What the server sends is then compressed as described
+     * by publish and send; what it receives is up to the client, and browsers compress every message. Set to false for routes that receive
+     * very many small messages, or that echo user input next to a secret in one message. */
+    compression?: boolean;
     /** Handler for when WebSocket backpressure drains. Check ws.getBufferedAmount(). */
     drain?: (ws: WebSocket<UserData>) => void;
     /** Handler for a dropped WebSocket message. Messages can be dropped due to specified backpressure settings.
@@ -339,42 +370,22 @@ interface WebSocketBehavior<UserData> {
 /** Shape of the compiled native addon. */
 interface NativeModule {
     App: (options?: AppOptions) => TemplatedApp;
-    Client: (options?: ClientOptions) => TemplatedClient;
-    DEDICATED_COMPRESSOR: CompressOptions;
-    DEDICATED_COMPRESSOR_3KB: CompressOptions;
-    DEDICATED_COMPRESSOR_4KB: CompressOptions;
-    DEDICATED_COMPRESSOR_8KB: CompressOptions;
-    DEDICATED_COMPRESSOR_16KB: CompressOptions;
-    DEDICATED_COMPRESSOR_32KB: CompressOptions;
-    DEDICATED_COMPRESSOR_64KB: CompressOptions;
-    DEDICATED_COMPRESSOR_128KB: CompressOptions;
-    DEDICATED_COMPRESSOR_256KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR: CompressOptions;
-    DEDICATED_DECOMPRESSOR_512B: CompressOptions;
-    DEDICATED_DECOMPRESSOR_1KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR_2KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR_4KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR_8KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR_16KB: CompressOptions;
-    DEDICATED_DECOMPRESSOR_32KB: CompressOptions;
-    DISABLED: CompressOptions;
     getParts: (body: RecognizedString, contentType: RecognizedString) => MultipartField[] | undefined;
     LIBUS_LISTEN_EXCLUSIVE_PORT: ListenOptions;
-    SHARED_COMPRESSOR: CompressOptions;
-    SHARED_DECOMPRESSOR: CompressOptions;
     SSLApp: (options: AppOptions) => TemplatedApp;
-    SSLClient: (options: ClientOptions) => TemplatedClient;
+    SSLWebSocketClient: (options: ClientOptions) => TemplatedClient;
     /** Closes a listen socket. This is idempotent; closing an already closed token is a no-op. */
     us_listen_socket_close: (listenSocket: us_listen_socket) => void;
     /** Returns a socket's local port. Throws if a listen socket token has been closed, including by app.close(). */
     us_socket_local_port: (socket: us_socket | us_listen_socket) => number;
+    WebSocketClient: (options?: ClientOptions) => TemplatedClient;
 }
 
 
 export type {
     AppOptions,
     ClientOptions,
-    CompressOptions,
+    ClientWebSocket,
     ConnectBehavior,
     ConnectError,
     HttpRequest,

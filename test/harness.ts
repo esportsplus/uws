@@ -5,7 +5,7 @@ import { request as httpsRequest } from 'node:https';
 import { us_listen_socket_close, us_socket_local_port } from '../src/index';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { RequestOptions } from 'node:https';
-import type { ConnectBehavior, ConnectError, TemplatedApp, TemplatedClient, us_listen_socket, WebSocket as UwsWebSocket } from '../src/index';
+import type { ClientWebSocket, ConnectBehavior, ConnectError, TemplatedApp, TemplatedClient, us_listen_socket } from '../src/index';
 import type { ClientOptions } from 'ws';
 
 import WebSocket from 'ws';
@@ -26,7 +26,7 @@ type Dialed<UserData = unknown> = {
     /** Resolves with the next message (queued or awaited), mirroring message(). */
     next: () => Promise<Message>;
     /** Resolves with the client WebSocket when the outbound handshake completes. */
-    opened: Promise<UwsWebSocket<UserData>>;
+    opened: Promise<ClientWebSocket<UserData>>;
 };
 
 type ConnectOptions = ClientOptions & {
@@ -131,12 +131,14 @@ function dial<UserData = unknown>(client: TemplatedClient, url: string, behavior
         waiters: ((message: Message) => void)[] = [],
         resolveClosed!: (closed: Closed) => void,
         resolveFailed!: (error: ConnectError) => void,
-        resolveOpened!: (ws: UwsWebSocket<UserData>) => void,
+        resolveOpened!: (ws: ClientWebSocket<UserData>) => void,
         closedPromise = new Promise<Closed>((resolve) => { resolveClosed = resolve; }),
         failedPromise = new Promise<ConnectError>((resolve) => { resolveFailed = resolve; }),
-        openedPromise = new Promise<UwsWebSocket<UserData>>((resolve) => { resolveOpened = resolve; });
+        openedPromise = new Promise<ClientWebSocket<UserData>>((resolve) => { resolveOpened = resolve; });
 
     client.connect<UserData>(url, {
+        // The promises below describe a single connection.
+        reconnect: false,
         ...behavior,
         close: (ws, code, reason) => {
             resolveClosed({ code, reason: text(reason) });

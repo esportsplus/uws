@@ -1,42 +1,31 @@
-/* The engine deliberately has no built-in reconnect; this is the JavaScript pattern. */
+/* This process has its own users, and gets its data from another server.
+ * The client connects again by itself whenever that server drops or cannot be reached. */
 
-import { Client, type ConnectBehavior } from '../../src/index';
+import { App, WebSocketClient } from '../../src/index';
 
-const url = 'ws://127.0.0.1:9001';
-const baseDelay = 250;
-const maxDelay = 30_000;
-const client = Client();
-let attempts = 0;
+const app = App();
+const client = WebSocketClient();
 
-function scheduleReconnect(reason: string): void {
-    let delay = Math.min(maxDelay, baseDelay * 2 ** attempts);
-    let jitter = Math.floor(Math.random() * 250);
+app.ws('/*', {
+    open: (ws) => {
+        ws.subscribe('prices');
+    }
+}).listen(9002, (listenSocket) => {
+    console.log(listenSocket ? 'Listening to port 9002' : 'Failed to listen to port 9002');
+});
 
-    attempts++;
-    console.log(`Reconnecting after ${reason} in ${delay + jitter}ms`);
-    setTimeout(connect, delay + jitter);
-}
-
-function connect(): void {
-    let behavior: ConnectBehavior<undefined> = {
-        open: (_ws) => {
-            attempts = 0;
-            console.log('Connected');
-        },
-        message: (_ws, _message, _isBinary) => {
-            // Handle messages here.
-        },
-        failed: (error) => {
-            console.error(`Connection failed: ${error.code}: ${error.message}`);
-            scheduleReconnect(`failure (${error.code})`);
-        },
-        close: (_ws, code, _message) => {
-            console.log(`Connection closed: ${code}`);
-            scheduleReconnect(`close (${code})`);
-        }
-    };
-
-    client.connect<undefined>(url, behavior);
-}
-
-connect();
+client.connect('ws://127.0.0.1:9001', {
+    open: (_ws) => {
+        // Runs after every reconnect too, so ask the server for what you need in here.
+        console.log('Connected');
+    },
+    message: (_ws, message, isBinary) => {
+        app.publish('prices', message, isBinary);
+    },
+    failed: (error) => {
+        console.error(`Connection failed: ${error.code}: ${error.message}`);
+    },
+    close: (_ws, code, _message) => {
+        console.log(`Connection closed: ${code}`);
+    }
+});

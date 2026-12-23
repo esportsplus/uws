@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { App, Client, SSLApp, SSLClient } from '../../src/index';
+import { App, SSLApp, SSLWebSocketClient, WebSocketClient } from '../../src/index';
 import { dial, listen, sleep } from '../harness';
 import type { TemplatedApp } from '../../src/index';
 import type { Server } from '../harness';
@@ -46,7 +46,7 @@ afterAll(() => {
 
 describe('outbound connection lifecycle', () => {
     it('retires a graceful end() close before the next connect', async () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         for (let i = 0; i < 30; i++) {
             let dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`),
@@ -67,7 +67,7 @@ describe('outbound connection lifecycle', () => {
     });
 
     it('retires failed connects to a closed port', async () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         for (let i = 0; i < 60; i++) {
             let dialed = dial(client, 'ws://127.0.0.1:1/');
@@ -80,18 +80,16 @@ describe('outbound connection lifecycle', () => {
     });
 
     it('throws CLIENT_CLOSED when a closed client is reused', () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         client.close();
 
         expect(() => dial(client, `ws://127.0.0.1:${server.port}/echo`)).toThrow('CLIENT_CLOSED');
-        expect(() => client.publish('topic', 'message')).toThrow('CLIENT_CLOSED');
-        expect(() => client.numSubscribers('topic')).toThrow('CLIENT_CLOSED');
         expect(client.close()).toBe(client);
     });
 
     it('can close from failed, open, message and close handlers', async () => {
-        let failedClient = Client();
+        let failedClient = WebSocketClient();
         await new Promise<void>((resolve) => {
             failedClient.connect('ws://127.0.0.1:1/', {
                 failed: () => {
@@ -103,20 +101,20 @@ describe('outbound connection lifecycle', () => {
         });
         await sleep(10);
 
-        let openClient = Client(), openDialed = dial(openClient, `ws://127.0.0.1:${server.port}/echo`, {
+        let openClient = WebSocketClient(), openDialed = dial(openClient, `ws://127.0.0.1:${server.port}/echo`, {
             open: () => { openClient.close(); }
         });
         await openDialed.closed;
         await sleep(10);
 
-        let messageClient = Client(), messageDialed = dial(messageClient, `ws://127.0.0.1:${server.port}/echo`, {
+        let messageClient = WebSocketClient(), messageDialed = dial(messageClient, `ws://127.0.0.1:${server.port}/echo`, {
             open: (ws) => { ws.send('close'); },
             message: () => { messageClient.close(); }
         });
         await messageDialed.closed;
         await sleep(10);
 
-        let closeClient = Client(), closeDialed = dial(closeClient, `ws://127.0.0.1:${server.port}/echo`, {
+        let closeClient = WebSocketClient(), closeDialed = dial(closeClient, `ws://127.0.0.1:${server.port}/echo`, {
             open: (ws) => { ws.end(); },
             close: () => { closeClient.close(); }
         });
@@ -125,7 +123,7 @@ describe('outbound connection lifecycle', () => {
     });
 
     it('safely retires a slot and closes its client in the same tick', async () => {
-        let client = Client(), dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`, {
+        let client = WebSocketClient(), dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`, {
             open: (ws) => { ws.end(); },
             close: () => { client.close(); }
         });
@@ -135,7 +133,7 @@ describe('outbound connection lifecycle', () => {
     });
 
     it('safely frees a client closed while resolving', async () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         client.connect('ws://a-host-that-does-not-resolve.invalid.test/', {
             failed: () => {},
@@ -148,7 +146,7 @@ describe('outbound connection lifecycle', () => {
     /* RSS-based, so skip under ASAN: the sanitizer's shadow memory and redzones inflate per-allocation
      * growth far past the bound even with the leak fixed. The ASAN run instead proves no use-after-free. */
     it.skipIf(process.platform !== 'linux' || !!process.env.ASAN_OPTIONS)('stays bounded across thousands of reconnects', async () => {
-        let client = Client();
+        let client = WebSocketClient();
 
         async function cycle(): Promise<void> {
             let dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`),
@@ -188,7 +186,7 @@ describe('outbound connection lifecycle', () => {
     /* Each cycle owns a new parent context, TopicTree and (for SSL) SSL_CTX. close() must release
      * those owners on the next loop tick, rather than retaining them until environment teardown. */
     it.skipIf(process.platform !== 'linux' || !!process.env.ASAN_OPTIONS)('stays bounded across thousands of closed clients', async () => {
-        async function cycle(client: ReturnType<typeof Client>, url: string): Promise<void> {
+        async function cycle(client: ReturnType<typeof WebSocketClient>, url: string): Promise<void> {
             let dialed = dial(client, url);
 
             await dialed.opened;
@@ -197,23 +195,23 @@ describe('outbound connection lifecycle', () => {
         }
 
         for (let i = 0; i < 100; i++) {
-            await cycle(Client(), `ws://127.0.0.1:${server.port}/echo`);
+            await cycle(WebSocketClient(), `ws://127.0.0.1:${server.port}/echo`);
         }
         await sleep(50);
         let baseline = process.memoryUsage().rss;
 
         for (let i = 0; i < 2000; i++) {
-            await cycle(Client(), `ws://127.0.0.1:${server.port}/echo`);
+            await cycle(WebSocketClient(), `ws://127.0.0.1:${server.port}/echo`);
         }
         await sleep(50);
         expect(process.memoryUsage().rss - baseline).toBeLessThan(24 * 1024 * 1024);
     });
 
-    /* Every SSLClient() parses Node's full default CA bundle into a fresh X509 store and then runs a TLS
+    /* Every SSLWebSocketClient() parses Node's full default CA bundle into a fresh X509 store and then runs a TLS
      * handshake, so 2100 serial cycles take well over the default 10 s on CI runners. */
     it.skipIf(process.platform !== 'linux' || !!process.env.ASAN_OPTIONS)('stays bounded across thousands of closed SSL clients', async () => {
         async function cycle(): Promise<void> {
-            let client = SSLClient({ reject_unauthorized: false }),
+            let client = SSLWebSocketClient({ reject_unauthorized: false }),
                 dialed = dial(client, `wss://127.0.0.1:${sslServer.port}/echo`, { rejectUnauthorized: false });
 
             await dialed.opened;
@@ -294,7 +292,7 @@ describe('cancelled connect ownership', () => {
          * tears down; under ASAN this proves the destructor free is reached and single (no double-free), which
          * is the safety half of the leak fix. The reclaim half is the gc-guarded test below. */
         for (let i = 0; i < 40; i++) {
-            let client = Client();
+            let client = WebSocketClient();
 
             client.connect('ws://a-host-that-does-not-resolve.invalid.test/', {
                 userData: { i },
@@ -309,7 +307,7 @@ describe('cancelled connect ownership', () => {
     });
 
     it.skipIf(!globalThis.gc)('releases userData when close cancels a connect in the same tick', async () => {
-        let client = Client(),
+        let client = WebSocketClient(),
             userData: object | undefined = {},
             ref = new WeakRef(userData),
             resolveFinalized!: () => void,

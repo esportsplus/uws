@@ -6,7 +6,7 @@ App()
         res.end('Hello World!');
     })
     .ws('/*', {
-        compression: 0,
+        compression: false,
         idleTimeout: 0,
         maxBackpressure: 16 * 1024 * 1024,
         maxPayloadLength: 1024 * 1024,

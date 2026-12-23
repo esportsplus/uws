@@ -235,10 +235,11 @@ public:
         other.topicTree = nullptr;
     }
 
-    TemplatedApp(SocketContextOptions options = {}, size_t maxHeaderSize = DEFAULT_MAX_HEADER_SIZE) {
+    TemplatedApp(SocketContextOptions options = {}, size_t maxHeaderSize = DEFAULT_MAX_HEADER_SIZE, unsigned int keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_S) {
         httpContext = HttpContext<SSL>::create(Loop::get(), options);
         if (httpContext) {
             httpContext->getSocketContextData()->maxHeaderSize = maxHeaderSize;
+            httpContext->getSocketContextData()->keepAliveTimeout = keepAliveTimeout;
         }
 
         /* Register default handler for 404 (can be overridden by user) */

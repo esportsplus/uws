@@ -39,7 +39,7 @@ private:
 
 public:
 
-    /* This one points to the App's shared topicTree */
+    /* This one points to the App's shared topicTree, null for a client */
     TopicTree<TopicTreeMessage, TopicTreeBigMessage> *topicTree;
 
     /* The callbacks for this context */

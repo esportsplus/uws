@@ -229,7 +229,7 @@ REMOTE
 }
 
 # Client role: run the Autobahn fuzzingserver in Docker (listens on 9001) and drive it with our
-# uWS.Client echo-client. The server writes the report under clients/index.json on updateReports.
+# WebSocketClient echo-client. The server writes the report under clients/index.json on updateReports.
 do_autobahn_client() {
     do_sync
     do_build
