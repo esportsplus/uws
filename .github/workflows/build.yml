@@ -65,6 +65,16 @@ jobs:
       - name: Setup Windows
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
+      # Visual Studio's headers reject any clang older than they expect, and the image's own LLVM lags behind them.
+      # The clang bundled with Visual Studio always matches
+      - name: Use Visual Studio's clang
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
+          if (-not (Test-Path "$bin\clang++.exe")) { throw "No clang in $bin" }
+          Add-Content $env:GITHUB_PATH $bin
+          & "$bin\clang++.exe" --version
       - name: Setup NASM for Windows
         if: matrix.os == 'windows-latest'
         uses: ilammy/setup-nasm@v1.2.1
