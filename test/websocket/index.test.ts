@@ -1,8 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { App, DEDICATED_COMPRESSOR, DEDICATED_DECOMPRESSOR, SHARED_COMPRESSOR, SSLApp } from '../../src/index';
+import { App, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, DEDICATED_DECOMPRESSOR, SHARED_COMPRESSOR, SSLApp } from '../../src/index';
 import { closed, connect, handshake, listen, loopback, message, raw, sleep, text } from '../harness';
 import type { TemplatedApp, WebSocket as UwsWebSocket } from '../../src/index';
 import type { Server } from '../harness';
+import type { Socket } from 'node:net';
 
 import WebSocket from 'ws';
 
@@ -462,8 +464,15 @@ async function until(predicate: () => boolean, label: string, ms = 3000): Promis
     expect(predicate(), label).toBe(true);
 }
 
-function socketOf(ws: WebSocket): { pause: () => void; resume: () => void } {
-    return (ws as unknown as { _socket: { pause: () => void; resume: () => void } })._socket;
+function maskedFrame(opCode: number, payload: string): Buffer {
+    let data = Buffer.from(payload),
+        mask = [1, 2, 3, 4];
+
+    return Buffer.from([0x80 | opCode, 0x80 | data.length, ...mask, ...data.map((byte, i) => byte ^ mask[i % 4])]);
+}
+
+function socketOf(ws: WebSocket): Socket {
+    return (ws as unknown as { _socket: Socket })._socket;
 }
 
 
@@ -1024,6 +1033,39 @@ describe('compression', () => {
         ws.close();
     });
 
+    // The block repeats at a distance only windows larger than the 3 KB compressor's 512 bytes can reach.
+    it.each([
+        ['256 KB', DEDICATED_COMPRESSOR, true, 'permessage-deflate; client_no_context_takeover'],
+        ['32 KB', DEDICATED_COMPRESSOR_32KB, true, 'permessage-deflate; client_no_context_takeover; server_max_window_bits=12'],
+        ['3 KB', DEDICATED_COMPRESSOR_3KB, false, 'permessage-deflate; client_no_context_takeover; server_max_window_bits=9']
+    ] as const)('compresses with the window of the configured %s compressor', async (_name, compression, reachesRepeats, extension) => {
+        let block = randomBytes(2048),
+            payload = Buffer.concat(Array.from({ length: 8 }, () => block)),
+            sized = listen(App().ws('/*', {
+                compression,
+                message: (ws) => { ws.send(payload, true, true); }
+            })),
+            { headers, ws } = await handshake(sized.url, { perMessageDeflate: true });
+
+        try {
+            let before = socketOf(ws).bytesRead,
+                reply = message(ws);
+
+            expect(headers['sec-websocket-extensions']).toBe(extension);
+            ws.send('go');
+            expect((await bounded(reply, 'compressed reply')).data.equals(payload)).toBe(true);
+
+            let wire = socketOf(ws).bytesRead - before;
+
+            if (reachesRepeats) { expect(wire).toBeLessThan(block.length * 2); }
+            else { expect(wire).toBeGreaterThan(block.length * 7); }
+        }
+        finally {
+            ws.terminate();
+            sized.close();
+        }
+    });
+
     it('skips compression when the client does not offer it', async () => {
         let { headers, ws } = await handshake(`${server.url}/shared`, { perMessageDeflate: false }),
             reply = message(ws);
@@ -1148,6 +1190,110 @@ describe('backpressure', () => {
         expect(captured.unlimitedDrained).toBe(0);
         ws.close();
     }, 15000);
+
+    it('delivers a large message sent from drain to a paused reader', async () => {
+        let payload = Buffer.alloc(16 * 1024 * 1024, Buffer.from(Array.from({ length: 251 }, (_, i) => i))),
+            resolveStalled!: () => void,
+            sent = 0,
+            stalled = new Promise<void>((resolve) => { resolveStalled = resolve; }),
+            filled = false,
+            draining = listen(App().ws('/*', {
+                drain: (ws) => {
+                    if (sent || ws.getBufferedAmount()) {
+                        return;
+                    }
+
+                    socketOf(reader).pause();
+                    // Uncorked, unsubscribed and nothing buffered: every send takes the zero-copy path until one is partial.
+                    do { sent++; } while (ws.send(payload, true) === 1);
+                    resolveStalled();
+                },
+                maxBackpressure: 0,
+                message: (ws) => {
+                    while (!ws.getBufferedAmount()) { ws.send(FLOOD, true); }
+                    filled = true;
+                }
+            })),
+            reader = await connect(draining.url, { perMessageDeflate: false });
+
+        try {
+            let received = 0,
+                intact = true,
+                complete = new Promise<void>((resolve) => {
+                    reader.on('message', (data) => {
+                        if ((data as Buffer).length === FLOOD.length) {
+                            return;
+                        }
+
+                        intact &&= (data as Buffer).equals(payload);
+
+                        if (++received === sent) {
+                            resolve();
+                        }
+                    });
+                });
+
+            socketOf(reader).pause();
+            reader.send('fill');
+            await until(() => filled, 'backpressure builds');
+            socketOf(reader).resume();
+            await bounded(stalled, 'partial send from drain');
+            socketOf(reader).resume();
+            await bounded(complete, 'message sent from drain arrives', 5000);
+            expect(intact).toBe(true);
+            expect(received).toBe(sent);
+        }
+        finally {
+            reader.terminate();
+            draining.close();
+        }
+    }, 15000);
+
+    // Splitting after the 6 byte header and part of the payload takes the fragmented control frame branch.
+    it.each([
+        ['complete', 0],
+        ['fragmented', 8]
+    ] as const)('stops reading frames after dropped ends the socket on a %s ping', async (_name, split) => {
+        let ping = maskedFrame(9, 'ping'),
+            seen: string[] = [],
+            // Below 16 KB so that refilling never takes the zero-copy path.
+            fill = (ws: UwsWebSocket<unknown>): void => {
+                while (ws.getBufferedAmount() <= 1024) { ws.send(FLOOD.subarray(0, 8 * 1024), true); }
+            },
+            limited = listen(App().ws('/*', {
+                close: (_ws, code) => { seen.push(`close:${code}`); },
+                // Keeps the socket over the limit however much the kernel absorbs.
+                drain: fill,
+                dropped: (ws) => {
+                    seen.push('dropped');
+                    ws.end(1008);
+                },
+                maxBackpressure: 1024,
+                message: (ws, data) => {
+                    seen.push(text(data));
+                    fill(ws);
+                },
+                ping: () => { seen.push('ping'); }
+            })),
+            ws = await connect(limited.url, { perMessageDeflate: false });
+
+        try {
+            let done = closed(ws);
+
+            socketOf(ws).pause();
+            socketOf(ws).write(Buffer.concat([maskedFrame(1, 'fill'), ping.subarray(0, split)]));
+            await until(() => seen.length > 0, 'backpressure builds');
+            socketOf(ws).write(Buffer.concat([ping.subarray(split), maskedFrame(1, 'after')]));
+            await until(() => seen.length > 1, 'ping is answered');
+            socketOf(ws).resume();
+            await bounded(done, 'socket closes after draining');
+            expect(seen).toEqual(['fill', 'dropped', 'close:1008']);
+        }
+        finally {
+            ws.terminate();
+            limited.close();
+        }
+    });
 
     it.skipIf(!process.env.UWS_SLOW_TESTS)('handles SSL backpressure and compression', async () => {
         let buffered = 0, drained: number | undefined, statuses: number[] = [],

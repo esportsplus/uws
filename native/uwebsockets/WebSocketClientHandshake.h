@@ -479,7 +479,7 @@ struct WebSocketClientHandshake {
             options = CompressOptions::SHARED_COMPRESSOR;
         } else {
             options = (CompressOptions) ((uint32_t) (compressionWindow << 4) | (uint32_t) (compressionWindow - 7));
-            if (wanted & DEDICATED_COMPRESSOR_3KB) {
+            if ((wanted & CompressOptions::_COMPRESSOR_MASK) == DEDICATED_COMPRESSOR_3KB) {
                 options = DEDICATED_COMPRESSOR_3KB;
             }
         }

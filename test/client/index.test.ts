@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { App, Client, DEDICATED_COMPRESSOR, SHARED_COMPRESSOR, SSLApp, SSLClient } from '../../src/index';
+import { App, Client, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SSLApp, SSLClient } from '../../src/index';
 import { dial, listen, sleep, startConnectProxy, text } from '../harness';
-import type { AddressInfo, Server as NetServer } from 'node:net';
+import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import type { TemplatedApp, TemplatedClient } from '../../src/index';
 import type { Server } from '../harness';
 
@@ -139,10 +139,10 @@ function raw(respond: (key: string) => string | null, mode: 'headers' | 'first-b
     });
 }
 
-function wsServer(onConnection: (ws: import('ws').WebSocket) => void): Promise<WsServer> {
+function wsServer(onConnection: (ws: import('ws').WebSocket) => void, perMessageDeflate = false): Promise<WsServer> {
     return new Promise((resolve, reject) => {
         let peers = new Set<import('ws').WebSocket>(),
-            server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+            server = new WebSocketServer({ host: '127.0.0.1', perMessageDeflate, port: 0 });
 
         server.once('error', reject);
         server.on('connection', (ws) => {
@@ -939,6 +939,42 @@ describe('outbound compression', () => {
 
         ws.close();
         await dialed.closed;
+    });
+
+    // The block repeats at a distance only windows larger than the 3 KB compressor's 512 bytes can reach.
+    it.each([
+        ['256 KB', DEDICATED_COMPRESSOR, true],
+        ['32 KB', DEDICATED_COMPRESSOR_32KB, true],
+        ['3 KB', DEDICATED_COMPRESSOR_3KB, false]
+    ] as const)('compresses with the window of the configured %s compressor', async (_name, compression, reachesRepeats) => {
+        let block = randomBytes(2048),
+            payload = Buffer.concat(Array.from({ length: 8 }, () => block)),
+            resolveReceived!: (received: { data: Buffer; extensions: string; wire: number }) => void,
+            received = new Promise<{ data: Buffer; extensions: string; wire: number }>((resolve) => { resolveReceived = resolve; }),
+            controlled = await wsServer((peer) => {
+                let socket = (peer as unknown as { _socket: Socket })._socket,
+                    before = socket.bytesRead;
+
+                peer.once('message', (data) => {
+                    resolveReceived({ data: data as Buffer, extensions: peer.extensions, wire: socket.bytesRead - before });
+                });
+            }, true),
+            dialed = dial(client, `ws://127.0.0.1:${controlled.port}/`, { compression }),
+            ws = await dialed.opened;
+
+        ws.send(payload, true, true);
+
+        let { data, extensions, wire } = await received;
+
+        expect(extensions).toBe('permessage-deflate');
+        expect(data.equals(payload)).toBe(true);
+
+        if (reachesRepeats) { expect(wire).toBeLessThan(block.length * 2); }
+        else { expect(wire).toBeGreaterThan(block.length * 7); }
+
+        ws.close();
+        await dialed.closed;
+        await controlled.close();
     });
 
     it('round trips uncompressed when the server offers none', async () => {
