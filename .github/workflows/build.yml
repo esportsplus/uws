@@ -151,6 +151,9 @@ jobs:
         run: printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$HOME/.npmrc"
       - name: Install
         run: pnpm install --frozen-lockfile
+        env:
+          # prepare builds the package, and the type-aware linter has no musl binary. The other jobs lint
+          ESPORTSPLUS_LINT: '0'
       - name: Identify addon cache
         id: addon
         shell: bash
