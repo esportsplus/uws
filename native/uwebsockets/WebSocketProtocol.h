@@ -474,10 +474,22 @@ public:
             parseNext:
             while (length >= SHORT_MESSAGE_HEADER) {
 
-                // invalid reserved bits / invalid opcodes / invalid control frames / set compressed frame
-                if ((rsv1(src) && !Impl::setCompressed(wState, user)) || rsv23(src) || (getOpCode(src) > 2 && getOpCode(src) < 8) ||
+                // invalid reserved bits / invalid opcodes / invalid control frames
+                if (rsv23(src) || (getOpCode(src) > 2 && getOpCode(src) < 8) ||
                     getOpCode(src) > 10 || (getOpCode(src) > 2 && (!isFin(src) || payloadLength(src) > 125)) ||
                     (!isServer && (((unsigned char *) src)[1] & 0x80))) {
+                    Impl::forceClose(wState, user, ERR_PROTOCOL);
+                    return;
+                }
+
+                /* Spill until we have the whole header. We parse it again from the start when more data arrives,
+                 * so nothing above this line may change state. */
+                if (length < (payloadLength(src) < 126 ? SHORT_MESSAGE_HEADER : payloadLength(src) == 126 ? MEDIUM_MESSAGE_HEADER : LONG_MESSAGE_HEADER)) {
+                    break;
+                }
+
+                // set compressed frame, invalid unless negotiated. Must run exactly once per frame
+                if (rsv1(src) && !Impl::setCompressed(wState, user)) {
                     Impl::forceClose(wState, user, ERR_PROTOCOL);
                     return;
                 }
@@ -487,13 +499,9 @@ public:
                         return;
                     }
                 } else if (payloadLength(src) == 126) {
-                    if (length < MEDIUM_MESSAGE_HEADER) {
-                        break;
-                    } else if(consumeMessage<MEDIUM_MESSAGE_HEADER, uint16_t>(protocol::cond_byte_swap<uint16_t>(protocol::bit_cast<uint16_t>(src + 2)), src, length, wState, user)) {
+                    if (consumeMessage<MEDIUM_MESSAGE_HEADER, uint16_t>(protocol::cond_byte_swap<uint16_t>(protocol::bit_cast<uint16_t>(src + 2)), src, length, wState, user)) {
                         return;
                     }
-                } else if (length < LONG_MESSAGE_HEADER) {
-                    break;
                 } else if (consumeMessage<LONG_MESSAGE_HEADER, uint64_t>(protocol::cond_byte_swap<uint64_t>(protocol::bit_cast<uint64_t>(src + 2)), src, length, wState, user)) {
                     return;
                 }

@@ -173,8 +173,9 @@ protected:
 
     /* Returns the user space backpressure. */
     unsigned int getBufferedAmount() {
-        /* We return the actual amount of bytes in backbuffer, including pendingRemoval */
-        return (unsigned int) getAsyncSocketData()->buffer.totalLength();
+        /* Excludes sent bytes pending removal. Limits, drain events and idle timeouts all depend on
+         * this reflecting every partial write. */
+        return (unsigned int) getAsyncSocketData()->buffer.length();
     }
 
     /* Returns the text representation of an IPv4 or IPv6 address */

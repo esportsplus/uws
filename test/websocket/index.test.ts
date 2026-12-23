@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { constants, deflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { App, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, DEDICATED_DECOMPRESSOR, SHARED_COMPRESSOR, SSLApp } from '../../src/index';
 import { closed, connect, handshake, listen, loopback, message, raw, sleep, text } from '../harness';
@@ -464,11 +465,22 @@ async function until(predicate: () => boolean, label: string, ms = 3000): Promis
     expect(predicate(), label).toBe(true);
 }
 
-function maskedFrame(opCode: number, payload: string): Buffer {
-    let data = Buffer.from(payload),
+function maskedFrame(opCode: number, payload: string, compressed = false): Buffer {
+    let data = compressed ? deflateRawSync(payload, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4) : Buffer.from(payload),
+        length = [data.length],
         mask = [1, 2, 3, 4];
 
-    return Buffer.from([0x80 | opCode, 0x80 | data.length, ...mask, ...data.map((byte, i) => byte ^ mask[i % 4])]);
+    if (data.length > 0xffff) {
+        length = [127, 0, 0, 0, 0, data.length >>> 24, data.length >>> 16, data.length >>> 8, data.length];
+    }
+    else if (data.length > 125) {
+        length = [126, data.length >>> 8, data.length];
+    }
+
+    return Buffer.concat([
+        Buffer.from([0x80 | (compressed ? 0x40 : 0) | opCode, 0x80 | length[0], ...length.slice(1), ...mask]),
+        data.map((byte, i) => byte ^ mask[i % 4])
+    ]);
 }
 
 function socketOf(ws: WebSocket): Socket {
@@ -1191,6 +1203,50 @@ describe('backpressure', () => {
         ws.close();
     }, 15000);
 
+    it('reports partial progress of a slow reader to drain and getBufferedAmount', async () => {
+        let backlog = 0,
+            buffered: number[] = [],
+            size = 64 * 1024 * 1024,
+            slow = listen(App().ws('/*', {
+                drain: (ws) => { buffered.push(ws.getBufferedAmount()); },
+                maxBackpressure: 0,
+                message: (ws) => {
+                    ws.send(Buffer.alloc(size, 7), true);
+                    backlog = ws.getBufferedAmount();
+                }
+            })),
+            ws = await connect(slow.url, { maxPayload: size, perMessageDeflate: false });
+
+        try {
+            let read = 0,
+                reply = message(ws);
+
+            socketOf(ws).pause();
+            ws.send('fill');
+            await until(() => backlog > 0, 'backpressure builds');
+            expect(backlog).toBeGreaterThan(size / 2);
+            // Read well under half of the backlog: sent bytes must stop counting before they are trimmed.
+            socketOf(ws).on('data', (chunk) => {
+                read += chunk.length;
+
+                if (read > size / 4) {
+                    socketOf(ws).pause();
+                }
+            });
+            socketOf(ws).resume();
+            await until(() => read > size / 4, 'reader advances');
+            await until(() => buffered.some((amount) => amount < backlog), 'drain reports progress');
+            expect(buffered.at(-1)).toBeGreaterThan(backlog / 2);
+            read = -Infinity;
+            socketOf(ws).resume();
+            expect((await bounded(reply, 'message arrives', 5000)).data.equals(Buffer.alloc(size, 7))).toBe(true);
+        }
+        finally {
+            ws.terminate();
+            slow.close();
+        }
+    }, 15000);
+
     it('delivers a large message sent from drain to a paused reader', async () => {
         let payload = Buffer.alloc(16 * 1024 * 1024, Buffer.from(Array.from({ length: 251 }, (_, i) => i))),
             resolveStalled!: () => void,
@@ -1433,6 +1489,48 @@ describe('raw WebSocket frames', () => {
             result = await raw(server.port, [request, ping.subarray(0, 3), ping.subarray(3)], { delay: 25 });
 
         expect(result.data.includes(Buffer.from([0x8a, 1, 'p'.charCodeAt(0)]))).toBe(true);
+    });
+
+    it.each([
+        ['7-bit', 'x'.repeat(60), 6],
+        ['16-bit', randomBytes(300).toString('hex'), 8],
+        ['64-bit', randomBytes(80000).toString('hex'), 14]
+    ] as const)('accepts a compressed frame with a %s length split at every header byte', async (_name, payload, header) => {
+        let echo = listen(App().ws('/*', {
+                compression: SHARED_COMPRESSOR,
+                maxPayloadLength: 1024 * 1024,
+                message: (ws, data, isBinary) => { ws.send(data, isBinary); }
+            })),
+            frame = maskedFrame(1, payload, true),
+            clients = await Promise.all(Array.from({ length: header }, () => connect(echo.url)));
+
+        try {
+            await Promise.all(clients.map(async (ws, i) => {
+                let reply = message(ws);
+
+                socketOf(ws).write(frame.subarray(0, i + 1));
+                await sleep(50);
+                // The next frame shares the read, so the parser must also resume at the right offset.
+                socketOf(ws).write(Buffer.concat([frame.subarray(i + 1), maskedFrame(1, 'next', true)]));
+                expect((await bounded(reply, `split after byte ${i + 1}`)).data.toString() === payload, `split after byte ${i + 1}`).toBe(true);
+                expect((await bounded(message(ws), 'following frame')).data.toString()).toBe('next');
+            }));
+        }
+        finally {
+            clients.forEach((ws) => ws.terminate());
+            echo.close();
+        }
+    });
+
+    it.each([6, 8])('rejects a compressed frame without negotiated compression, split after %i bytes', async (split) => {
+        let ws = await connect(`${server.url}/echo`, { perMessageDeflate: false }),
+            done = closed(ws),
+            frame = maskedFrame(1, randomBytes(300).toString('hex'), true);
+
+        socketOf(ws).write(frame.subarray(0, split));
+        await sleep(50);
+        socketOf(ws).write(frame.subarray(split));
+        expect((await bounded(done, 'socket closes')).code).toBe(1006);
     });
 });
 

@@ -228,7 +228,7 @@ private:
             }
 
             /* If we ever overstep maxBackpresure, exit immediately */
-            if (WebSocket<SSL, false, int>::SendStatus::DROPPED == ws->send(message.message, (OpCode) message.opCode, message.compress)) {
+            if (WebSocket<SSL, false, int>::SendStatus::DROPPED == ws->send(message.message, (OpCode) message.opCode, message.compress, true, &message.compressed)) {
                 if (needsUncork) {
                     ((AsyncSocket<SSL> *)ws)->uncork();
                     needsUncork = false;
@@ -363,7 +363,7 @@ public:
         if (message.length() >= LoopData::CORK_BUFFER_SIZE && !topicTree->isDraining()) {
             return topicTree->publishBig(nullptr, topic, {message, opCode, compress}, [](Subscriber *s, TopicTreeBigMessage &message) {
                 auto *ws = (WebSocket<SSL, false, int> *) s->user;
-                ws->send(message.message, (OpCode) message.opCode, message.compress);
+                ws->send(message.message, (OpCode) message.opCode, message.compress, true, &message.compressed);
             });
         }
         return topicTree->publish(nullptr, topic, {std::string(message), opCode, compress});

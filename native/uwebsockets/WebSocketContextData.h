@@ -19,11 +19,14 @@ struct TopicTreeMessage {
     std::string message;
     /*OpCode*/ int opCode;
     bool compress;
+    /* Filled by the first subscriber on the shared compressor, reused by the rest (see WebSocket::send) */
+    std::string compressed = {};
 };
 struct TopicTreeBigMessage {
     std::string_view message;
     /*OpCode*/ int opCode;
     bool compress;
+    std::string compressed = {};
 };
 
 template <bool, bool, typename> struct WebSocket;

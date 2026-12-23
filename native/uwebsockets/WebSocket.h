@@ -80,8 +80,9 @@ public:
     }
 
     /* Send or buffer a WebSocket frame, compressed or not. Returns BACKPRESSURE on increased user space backpressure,
-     * DROPPED on dropped message (due to backpressure) or SUCCCESS if you are free to send even more now. */
-    SendStatus send(std::string_view message, OpCode opCode = OpCode::BINARY, int compress = false, bool fin = true) {
+     * DROPPED on dropped message (due to backpressure) or SUCCCESS if you are free to send even more now.
+     * sharedCompressed, if given, holds this exact message as compressed by the shared compressor. It is filled if empty. */
+    SendStatus send(std::string_view message, OpCode opCode = OpCode::BINARY, int compress = false, bool fin = true, std::string *sharedCompressed = nullptr) {
         WebSocketContextData<SSL, isServer, USERDATA> *webSocketContextData = (WebSocketContextData<SSL, isServer, USERDATA> *) us_socket_context_ext(SSL,
             (us_socket_context_t *) us_socket_context(SSL, (us_socket_t *) this)
         );
@@ -160,8 +161,16 @@ public:
                         /* Compress using either shared or dedicated deflationStream */
                         if (webSocketData->deflationStream) {
                             message = webSocketData->deflationStream->deflate(loopData->zlibContext, message, false);
-                        } else {
+                        } else if (!sharedCompressed) {
                             message = loopData->deflationStream->deflate(loopData->zlibContext, message, true);
+                        } else {
+                            /* The shared compressor is reset after every message, so its output depends only on the
+                             * message and is the same for every subscriber. Copied, as deflate returns a view into
+                             * zlibContext that the next deflate overwrites. */
+                            if (sharedCompressed->empty()) {
+                                *sharedCompressed = loopData->deflationStream->deflate(loopData->zlibContext, message, true);
+                            }
+                            message = *sharedCompressed;
                         }
                     }
                 } else {
@@ -392,9 +401,9 @@ public:
         /* Publish as sender, does not receive its own messages even if subscribed to relevant topics */
         if (message.length() >= LoopData::CORK_BUFFER_SIZE && !webSocketContextData->topicTree->isDraining()) {
             return webSocketContextData->topicTree->publishBig(webSocketData->subscriber, topic, {message, opCode, compress}, [](Subscriber *s, TopicTreeBigMessage &message) {
-                auto *ws = (WebSocket<SSL, true, int> *) s->user;
+                auto *ws = (WebSocket<SSL, isServer, int> *) s->user;
 
-                ws->send(message.message, (OpCode)message.opCode, message.compress);
+                ws->send(message.message, (OpCode)message.opCode, message.compress, true, &message.compressed);
             });
         } else {
             return webSocketContextData->topicTree->publish(webSocketData->subscriber, topic, {std::string(message), opCode, compress});

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
+import { constants, deflateRawSync } from 'node:zlib';
 import { App, Client, DEDICATED_COMPRESSOR, DEDICATED_COMPRESSOR_32KB, DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SSLApp, SSLClient } from '../../src/index';
 import { dial, listen, sleep, startConnectProxy, text } from '../harness';
 import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
@@ -105,7 +106,7 @@ function build(): TemplatedApp {
 
 /** Minimal raw TCP server that answers one crafted HTTP response, computing a valid
  * Sec-WebSocket-Accept from the client's key so tests can flip individual response fields. */
-function raw(respond: (key: string) => string | null, mode: 'headers' | 'first-byte' | 'destroy' = 'headers'): Promise<RawServer> {
+function raw(respond: (key: string) => string | null, mode: 'headers' | 'first-byte' | 'destroy' = 'headers', accepted?: (socket: Socket) => void): Promise<RawServer> {
     return new Promise((resolve) => {
         let netServer = createServer((socket) => {
             let buffer = '';
@@ -127,7 +128,9 @@ function raw(respond: (key: string) => string | null, mode: 'headers' | 'first-b
                     response = respond(match ? match[1].trim() : '');
 
                 if (response !== null) {
+                    socket.setNoDelay(true);
                     socket.write(response);
+                    accepted?.(socket);
                 }
             });
         });
@@ -709,6 +712,38 @@ describe('outbound lifecycle and pub/sub', () => {
         await Promise.all([first.closed, second.closed]);
     });
 
+    it.each([['client', false], ['client', true], ['ws', false], ['ws', true]] as const)('fans out a big %s.publish, compress %s', async (publisher, compress) => {
+        let echo = await wsServer((peer) => { peer.on('error', () => {}); peer.on('message', (data) => { peer.send((data as Buffer).toString()); }); }, true),
+            options = { compression: SHARED_COMPRESSOR, maxPayloadLength: 1024 * 1024 },
+            first = dial(client, `ws://127.0.0.1:${echo.port}/`, options),
+            second = dial(client, `ws://127.0.0.1:${echo.port}/`, options),
+            payload = randomBytes(20000).toString('hex'),
+            firstWs = await first.opened,
+            secondWs = await second.opened,
+            outcome = (dialed: typeof first): Promise<string> => Promise.race([
+                dialed.next().then(({ data }) => text(data)),
+                dialed.closed.then(({ code, reason }) => `closed ${code} ${reason}`)
+            ]);
+
+        firstWs.subscribe('big');
+        secondWs.subscribe('big');
+
+        if (publisher === 'ws') {
+            expect(firstWs.publish('big', payload, false, compress)).toBe(true);
+            expect(await outcome(second)).toBe(payload);
+            // A socket does not receive its own publish.
+            firstWs.send('own');
+            expect(await outcome(first)).toBe('own');
+        }
+        else {
+            expect(client.publish('big', payload, false, compress)).toBe(true);
+            expect(await Promise.all([outcome(first), outcome(second)])).toEqual([payload, payload]);
+        }
+
+        await echo.close();
+        await Promise.all([first.closed, second.closed]);
+    });
+
     it('delivers a batched client.publish run in order', async () => {
         let dialed = dial(client, `ws://127.0.0.1:${server.port}/echo`),
             ws = await dialed.opened,
@@ -915,6 +950,35 @@ describe.skipIf(!process.env.UWS_SLOW_TESTS)('outbound idle frame-phase settings
 });
 
 describe('outbound compression', () => {
+    it.each([
+        ['7-bit', 'x'.repeat(60), 2],
+        ['16-bit', randomBytes(300).toString('hex'), 4],
+        ['64-bit', randomBytes(80000).toString('hex'), 10]
+    ] as const)('accepts a compressed server frame with a %s length split at every header byte', async (_name, payload, header) => {
+        let data = deflateRawSync(payload, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4),
+            length = header === 2 ? [data.length] : header === 4 ? [126, data.length >>> 8, data.length] : [127, 0, 0, 0, 0, data.length >>> 24, data.length >>> 16, data.length >>> 8, data.length],
+            frame = Buffer.concat([Buffer.from([0xc1, ...length]), data]);
+
+        expect(frame.length - data.length).toBe(header);
+
+        await Promise.all(Array.from({ length: header }, async (_, i) => {
+            let split = i + 1,
+                target = await raw((key) => upgradeResponse(key, { 'Sec-WebSocket-Extensions': 'permessage-deflate; client_no_context_takeover; server_no_context_takeover' }), 'headers', (socket) => {
+                    setTimeout(() => socket.write(frame.subarray(0, split)), 50);
+                    setTimeout(() => socket.write(frame.subarray(split)), 100);
+                }),
+                dialed = dial(client, `ws://127.0.0.1:${target.port}/`, { compression: SHARED_COMPRESSOR, maxPayloadLength: 1024 * 1024 }),
+                received = await Promise.race([
+                    dialed.next().then((received) => text(received.data)),
+                    dialed.closed.then(({ code, reason }) => `closed ${code} ${reason}`)
+                ]);
+
+            expect(received === payload ? 'intact' : received.slice(0, 80), `split after byte ${split}`).toBe('intact');
+            (await dialed.opened).close();
+            await dialed.closed;
+        }));
+    });
+
     it('round trips with the shared compressor', async () => {
         let payload = 'x'.repeat(4096),
             dialed = dial(client, `ws://127.0.0.1:${server.port}/echo-shared`, { compression: SHARED_COMPRESSOR }),

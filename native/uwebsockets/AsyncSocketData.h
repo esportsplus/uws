@@ -18,8 +18,9 @@ struct BackPressure {
     }
     void erase(unsigned int length) {
         pendingRemoval += length;
-        /* Always erase a minimum of 1/32th the current backpressure */
-        if (pendingRemoval > (buffer.length() >> 5)) {
+        /* Erasing copies what remains, so wait until at least half can go. This keeps the total
+         * copied while draining below the size of the buffer. */
+        if (pendingRemoval > (buffer.length() >> 1)) {
             std::string(buffer.begin() + pendingRemoval, buffer.end()).swap(buffer);
             pendingRemoval = 0;
         }
@@ -43,10 +44,6 @@ struct BackPressure {
     }
     const char *data() {
         return buffer.data() + pendingRemoval;
-    }
-    /* The total length, incuding pending removal */
-    size_t totalLength() {
-        return buffer.length();
     }
 };
 
