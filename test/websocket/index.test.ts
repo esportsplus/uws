@@ -1203,7 +1203,8 @@ describe('backpressure', () => {
         ws.close();
     }, 15000);
 
-    it('reports partial progress of a slow reader to drain and getBufferedAmount', async () => {
+    // Windows never sends in part: it takes in a whole message at once, however large.
+    it.skipIf(process.platform === 'win32')('reports partial progress of a slow reader to drain and getBufferedAmount', async () => {
         let backlog = 0,
             buffered: number[] = [],
             size = 64 * 1024 * 1024,

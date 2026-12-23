@@ -1130,16 +1130,23 @@ describe('compressed publishing', () => {
 
     it.each([['small', json], ['big', 'b'.repeat(40000)]])('hands dropped the original %s message', async (_name, payload) => {
         let dropped: string[] = [],
+            filled = 0,
+            published: boolean[] = [],
             dropping = App().ws('/*', {
                 compression: SHARED_COMPRESSOR,
                 dropped: (_ws, data) => { dropped.push(text(data)); },
                 maxBackpressure: 1024 * 1024,
                 message: (ws, data) => {
-                    if (text(data) === 'fill') {
-                        for (let i = 0; i < 8 && ws.getBufferedAmount() <= 1024 * 1024; i++) { ws.send(FILL); }
+                    if (text(data) === 'subscribe') {
+                        ws.subscribe('room');
+                        ws.send('subscribed');
+                        return;
                     }
-                    ws.subscribe('room');
-                    ws.send('subscribed');
+
+                    // Publishes right after filling, as Windows may take in the whole backlog any moment later.
+                    for (let i = 0; i < 8 && ws.getBufferedAmount() <= 1024 * 1024; i++) { ws.send(FILL); }
+                    filled = dropped.length;
+                    for (let i = 0; i < 3; i++) { published.push(dropping.publish('room', payload, false, true)); }
                 }
             }),
             droppingServer = listen(dropping),
@@ -1153,14 +1160,14 @@ describe('compressed publishing', () => {
             // Subscribers are visited in no particular order. Surround the paused one so that a healthy one
             // comes first and the compressed copy already exists when the message is dropped.
             await Promise.all(healthy.slice(0, 4).map(subscribe));
-            await backpressure(paused);
+            await subscribe(paused);
             await Promise.all(healthy.slice(4).map(subscribe));
-            let filled = dropped.length;
-
-            for (let i = 0; i < 3; i++) { expect(dropping.publish('room', payload, false, true)).toBe(true); }
-            for (let ws of healthy) {
+            socketOf(paused).pause();
+            paused.send('publish');
+            await Promise.all(healthy.map(async (ws) => {
                 expect(await bounded(receive(ws, 3), 'healthy subscriber')).toEqual([payload, payload, payload]);
-            }
+            }));
+            expect(published).toEqual([true, true, true]);
             // Small publishes are batched per subscriber and the batch stops at the first drop.
             expect(dropped.length).toBeGreaterThan(filled);
             for (let data of dropped.slice(filled)) { expect(data).toBe(payload); }
