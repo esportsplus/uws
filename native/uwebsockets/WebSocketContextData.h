@@ -21,7 +21,83 @@ struct TopicTreeMessage {
     bool compress;
     /* Filled by the first subscriber on the shared compressor, reused by the rest (see WebSocket::send) */
     std::string compressed = {};
+
+    /* Where a finished frame is in one of the buffers of Queue. A length of 0 is no frame */
+    struct Frame {
+        size_t offset = 0, length = 0;
+    } plain = {}, deflated = {};
+
+    struct Queue;
 };
+
+/* Messages between publish and drain, along with their frames. The server does not mask what it sends, so a frame is the
+ * same for every subscriber. As frames are kept in order, a run of messages is one piece of memory and takes one write. */
+struct TopicTreeMessage::Queue {
+private:
+    static constexpr size_t MAX_MESSAGES = 65535, MAX_LENGTH = 16 * 1024 * 1024, KEEP_CAPACITY = 1024 * 1024;
+
+    std::vector<TopicTreeMessage> messages;
+    std::string plainFrames, deflatedFrames;
+
+    static Frame append(std::string &frames, std::string_view payload, int opCode, bool compressed) {
+        Frame frame = {frames.length(), protocol::messageFrameSize<true>(payload.length())};
+        frames.resize(frame.offset + frame.length);
+        protocol::formatMessage<true>(frames.data() + frame.offset, payload.data(), payload.length(), (OpCode) opCode, payload.length(), compressed, true);
+        return frame;
+    }
+
+    static void reset(std::string &frames) {
+        frames.clear();
+        if (frames.capacity() > KEEP_CAPACITY) {
+            frames.shrink_to_fit();
+        }
+    }
+
+public:
+    /* Scratch space for putting together what is not in one piece */
+    std::string gathered;
+
+    TopicTreeMessage &operator[](uint32_t i) {
+        return messages[i];
+    }
+
+    size_t size() const {
+        return messages.size();
+    }
+
+    bool full() const {
+        return messages.size() >= MAX_MESSAGES || plainFrames.length() >= MAX_LENGTH;
+    }
+
+    void push(TopicTreeMessage &&message) {
+        message.plain = append(plainFrames, message.message, message.opCode, false);
+        messages.push_back(std::move(message));
+    }
+
+    void clear() {
+        messages.clear();
+        reset(plainFrames);
+        reset(deflatedFrames);
+        reset(gathered);
+    }
+
+    /* Invalidates what frame returned */
+    void deflate(TopicTreeMessage &message, LoopData *loopData) {
+        if (message.deflated.length) {
+            return;
+        }
+        if (message.compressed.empty()) {
+            message.compressed = loopData->deflationStream->deflate(loopData->zlibContext, message.message, true);
+        }
+        message.deflated = append(deflatedFrames, message.compressed, message.opCode, true);
+    }
+
+    std::string_view frame(const TopicTreeMessage &message, bool deflated) const {
+        const Frame &frame = deflated ? message.deflated : message.plain;
+        return {(deflated ? deflatedFrames : plainFrames).data() + frame.offset, frame.length};
+    }
+};
+
 struct TopicTreeBigMessage {
     std::string_view message;
     /*OpCode*/ int opCode;

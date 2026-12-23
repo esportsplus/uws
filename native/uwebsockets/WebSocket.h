@@ -213,6 +213,97 @@ public:
         return SUCCESS;
     }
 
+    /* Sends the messages that were published to this subscriber, stopping at the first one that is dropped */
+    void sendPublished(TopicTreeMessage::Queue &queue, const std::vector<Subscriber::Run> &runs) {
+        /* TLS copies what it could not write, and a client that stops reading is found out after one write */
+        static constexpr size_t MAX_WRITE = 64 * 1024;
+
+        WebSocketContextData<SSL, isServer, USERDATA> *webSocketContextData = (WebSocketContextData<SSL, isServer, USERDATA> *) us_socket_context_ext(SSL,
+            (us_socket_context_t *) us_socket_context(SSL, (us_socket_t *) this)
+        );
+        WebSocketData<isServer> *webSocketData = (WebSocketData<isServer> *) Super::getAsyncSocketData();
+
+        bool enabled = webSocketData->compressionStatus == WebSocketData<isServer>::ENABLED;
+        auto deflates = [enabled](const TopicTreeMessage &message) {
+            /* It is never valid to compress 0 bytes */
+            return enabled && message.compress && message.message.length();
+        };
+
+        /* A dedicated compressor depends on everything it has sent before, so its frames cannot be shared */
+        bool shared = !webSocketData->deflationStream;
+
+        if (enabled && shared) {
+            for (const Subscriber::Run &run : runs) {
+                for (uint32_t i = run.begin; i < run.end; i++) {
+                    if (deflates(queue[i])) {
+                        queue.deflate(queue[i], Super::getLoopData());
+                    }
+                }
+            }
+        }
+
+        size_t run = 0;
+        uint32_t i = runs[0].begin;
+        auto next = [&run, &i, &runs]() {
+            if (++i == runs[run].end && ++run < runs.size()) {
+                i = runs[run].begin;
+            }
+        };
+
+        while (run < runs.size() && !us_socket_is_closed(SSL, (us_socket_t *) this) && !webSocketData->isShuttingDown) {
+            if (shared && Super::canCork() && !getBufferedAmount()) {
+                /* Nothing is in the way, so write frames as they are */
+                std::string_view piece = queue.frame(queue[i], deflates(queue[i]));
+                queue.gathered.clear();
+
+                for (next(); run < runs.size(); next()) {
+                    std::string_view frame = queue.frame(queue[i], deflates(queue[i]));
+                    if (queue.gathered.length() + piece.length() + frame.length() > MAX_WRITE) {
+                        break;
+                    }
+                    if (piece.data() + piece.length() == frame.data()) {
+                        piece = {piece.data(), piece.length() + frame.length()};
+                    } else {
+                        queue.gathered.append(piece);
+                        piece = frame;
+                    }
+                }
+
+                if (queue.gathered.length()) {
+                    queue.gathered.append(piece);
+                    piece = queue.gathered;
+                }
+
+                auto [written, failed] = Super::write(piece.data(), (int) piece.length());
+                (void) written;
+                if (!failed && webSocketContextData->resetIdleTimeoutOnSend) {
+                    Super::timeout(webSocketContextData->idleTimeoutComponents.first);
+                    webSocketData->hasTimedOut = false;
+                }
+            } else {
+                /* Backpressure or a corked socket: send knows how to buffer, and when to drop */
+                bool needsUncork = Super::canCork();
+                if (needsUncork) {
+                    Super::cork();
+                }
+
+                SendStatus status;
+                do {
+                    TopicTreeMessage &message = queue[i];
+                    status = send(message.message, (OpCode) message.opCode, message.compress, true, &message.compressed);
+                    next();
+                } while (status != DROPPED && run < runs.size());
+
+                if (needsUncork) {
+                    Super::uncork();
+                }
+                if (status == DROPPED) {
+                    return;
+                }
+            }
+        }
+    }
+
     /* Send websocket close frame, emit close event, send FIN if successful.
      * Will not append a close reason if code is 0 or 1005. */
     void end(int code = 0, std::string_view message = {}) {

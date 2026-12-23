@@ -33,6 +33,11 @@ struct Subscriber {
 
     template <typename, typename> friend struct TopicTree;
 
+    /* Messages [begin, end) of the outgoing queue. Publishes in a row to the same topics are one run */
+    struct Run {
+        uint32_t begin, end;
+    };
+
 private:
     /* We use a factory */
     Subscriber() = default;
@@ -40,12 +45,8 @@ private:
     /* State of prev, next does not matter unless we are needsDrainage() since we are not in the list */
     Subscriber *prev, *next;
 
-    /* Any one subscriber can be part of at most 32 publishes before it needs a drain,
-     * or whatever encoding of runs or whatever we might do in the future */
-    uint16_t messageIndices[32];
-
-    /* This one matters the most, if it is 0 we are not in the list of drainableSubscribers */
-    unsigned char numMessageIndices = 0;
+    /* What is queued for us. This one matters the most, if it is empty we are not in the list of drainableSubscribers */
+    std::vector<Run> runs;
 
     /* Set when queued for deferred destruction */
     bool pendingDestruction = false;
@@ -59,17 +60,13 @@ public:
     void *user;
 
     bool needsDrainage() {
-        return numMessageIndices;
+        return !runs.empty();
     }
 };
 
+/* T::Queue holds the outgoing messages until every subscriber has been given its own */
 template <typename T, typename B>
 struct TopicTree {
-
-    enum IteratorFlags {
-        LAST = 1,
-        FIRST = 2
-    };
 
     /* Whomever is iterating this topic is locked to not modify its own list */
     Subscriber *iteratingSubscriber = nullptr;
@@ -83,7 +80,10 @@ private:
         std::string topicName;    // PUBLISH only.
         T message;               // PUBLISH only.
     };
-    std::function<bool(Subscriber *, T &, IteratorFlags)> cb;
+    /* A subscriber on alternating topics gets a run per message, so runs need a limit too */
+    static constexpr size_t MAX_RUNS = 256;
+
+    std::function<void(Subscriber *, typename T::Queue &, const std::vector<Subscriber::Run> &)> cb;
     std::unordered_map<std::string_view, std::unique_ptr<Topic>> topics;
     Subscriber *drainableSubscribers = nullptr;
     int drainingDepth = 0;
@@ -92,7 +92,7 @@ private:
     bool applying = false;
     std::vector<Subscriber *> pendingFree;
     std::vector<PendingOp> pendingOps;
-    std::vector<T> outgoingMessages;
+    typename T::Queue outgoingMessages;
 
     bool isIterating(Subscriber *s) {
         if (iteratingSubscriber == s) {
@@ -105,20 +105,8 @@ private:
     void drainImpl(Subscriber *s) {
         /* Before we call cb we need to make sure this subscriber will not report needsDrainage()
          * since WebSocket::send will call drain from within the cb in that case.*/
-        int numMessageIndices = s->numMessageIndices;
-        s->numMessageIndices = 0;
-
-        /* Then we emit cb */
-        for (int i = 0; i < numMessageIndices; i++) {
-            T &outgoingMessage = outgoingMessages[s->messageIndices[i]];
-
-            int flags = (i == numMessageIndices - 1) ? LAST : 0;
-
-            /* Returning true will stop drainage short (such as when backpressure is too high) */
-            if (cb(s, outgoingMessage, (IteratorFlags)(flags | (i == 0 ? FIRST : 0)))) {
-                break;
-            }
-        }
+        std::vector<Subscriber::Run> runs = std::exchange(s->runs, {});
+        cb(s, outgoingMessages, runs);
     }
 
     void unlinkDrainableSubscriber(Subscriber *s) {
@@ -215,7 +203,7 @@ private:
 
 public:
 
-    TopicTree(std::function<bool(Subscriber *, T &, IteratorFlags)> cb) : cb(cb) {
+    TopicTree(std::function<void(Subscriber *, typename T::Queue &, const std::vector<Subscriber::Run> &)> cb) : cb(cb) {
 
     }
 
@@ -278,7 +266,7 @@ public:
     void freeSubscriber(Subscriber *s) {
         if (!s) { return; }
         if (drainingDepth > 0 || applying) {
-            if (s->needsDrainage()) { unlinkDrainableSubscriber(s); s->numMessageIndices = 0; }
+            if (s->needsDrainage()) { unlinkDrainableSubscriber(s); s->runs.clear(); }
             pendingFree.push_back(s);
             s->pendingDestruction = true;
             pending = true;
@@ -292,7 +280,8 @@ public:
             drainingDepth++;
             unlinkDrainableSubscriber(s);
             drainImpl(s);
-            if (!drainableSubscribers) { outgoingMessages.clear(); }
+            /* A dropped handler may send to, and so drain, another subscriber while its own message is still in use */
+            if (!drainableSubscribers && drainingDepth == 1) { outgoingMessages.clear(); }
             leaveDraining();
         }
     }
@@ -302,7 +291,8 @@ public:
             drainingDepth++;
             for (Subscriber *s = drainableSubscribers; s;) {
                 Subscriber *next = s->next;
-                if (!wasFreed(s)) { drainImpl(s); }
+                /* A dropped handler may already have drained it by sending to it */
+                if (!wasFreed(s) && s->needsDrainage()) { drainImpl(s); }
                 s = next;
             }
             drainableSubscribers = nullptr;
@@ -345,20 +335,26 @@ public:
             deferOp({PendingOp::PUBLISH, sender, nullptr, std::string(topic), std::move(message)});
             return wanted;
         }
-        if (outgoingMessages.size() >= UINT16_MAX) { drain(); }
+        if (outgoingMessages.full()) { drain(); }
+        uint32_t index = (uint32_t) outgoingMessages.size();
         bool referencedMessage = false;
         drainingDepth++;
         iteratingTopic = topicPtr;
         for (Subscriber *s : *topicPtr) {
             if (sender != s) {
                 if (pending && detached(s, topicPtr)) { continue; }
-                if (s->numMessageIndices == 32) {
+                if (s->runs.size() && s->runs.back().end == index) {
+                    s->runs.back().end++;
+                    referencedMessage = true;
+                    continue;
+                }
+                if (s->runs.size() == MAX_RUNS) {
                     drain(s);
                     if (pending && detached(s, topicPtr)) { continue; }
                 }
                 referencedMessage = true;
-                s->messageIndices[s->numMessageIndices++] = (uint16_t) outgoingMessages.size();
-                if (s->numMessageIndices == 1) {
+                s->runs.push_back({index, index + 1});
+                if (s->runs.size() == 1) {
                     s->next = drainableSubscribers;
                     s->prev = nullptr;
                     if (s->next) { s->next->prev = s; }
@@ -367,7 +363,7 @@ public:
             }
         }
         iteratingTopic = nullptr;
-        if (referencedMessage) { outgoingMessages.emplace_back(std::move(message)); }
+        if (referencedMessage) { outgoingMessages.push(std::move(message)); }
         leaveDraining();
         return referencedMessage;
     }

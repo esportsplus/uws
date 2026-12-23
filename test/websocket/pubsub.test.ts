@@ -136,19 +136,24 @@ function reply(ws: UwsWebSocket<UserData>, value: unknown): void {
 
 function buildDrainApp(dropped: (ws: UwsWebSocket<unknown>, subscribers: UwsWebSocket<unknown>[]) => void, payload = 'd'.repeat(1024), count = 200, events: string[] = []): TemplatedApp {
     let built = App(),
+        drops = 0,
         subscribers: UwsWebSocket<unknown>[] = [];
 
     built.get('/flood', (res) => {
+        drops = 0;
         for (let i = 0; i < count; i++) {
             built.publish('drain', payload);
+            // Reaches nobody unless overflow() has connected a client.
+            built.publish('gap', '');
         }
-        res.end();
+        res.end(String(drops));
     });
 
     built.ws('/drain', {
         // Compressed, these repetitive payloads would never fill the backpressure limit.
         compression: false,
         dropped: (ws) => {
+            drops++;
             dropped(ws, subscribers);
         },
         // The readable sibling must hold the entire batch even with a small OS send buffer.
@@ -156,6 +161,10 @@ function buildDrainApp(dropped: (ws: UwsWebSocket<unknown>, subscribers: UwsWebS
         message: (ws, data) => {
             if (text(data) === 'subscribe') {
                 ws.subscribe('drain');
+                ws.send('subscribed');
+            }
+            else if (text(data) === 'gap') {
+                ws.subscribe('gap');
                 ws.send('subscribed');
             }
             else if (text(data) === 'fill') {
@@ -169,7 +178,9 @@ function buildDrainApp(dropped: (ws: UwsWebSocket<unknown>, subscribers: UwsWebS
             subscribers.push(ws);
         },
         subscription: (_ws, topic, newCount, oldCount) => {
-            events.push(`${text(topic)}:${newCount}:${oldCount}`);
+            if (text(topic) === 'drain') {
+                events.push(`drain:${newCount}:${oldCount}`);
+            }
         }
     });
 
@@ -191,6 +202,20 @@ async function backpressure(ws: WebSocket): Promise<void> {
     socketOf(ws).pause();
     ws.send('fill');
     await sleep(100);
+}
+
+/** Floods with another topic in between, so that a subscriber runs out of room and is drained from inside of a publish. */
+async function overflow(url: string): Promise<void> {
+    let other = await prime(url, false);
+
+    other.send('gap');
+    await message(other);
+
+    let response = await fetch(`${url}/flood`);
+
+    expect(response.status).toBe(200);
+    expect(Number(await response.text())).toBeGreaterThan(0);
+    other.terminate();
 }
 
 /** Resolves with whether each of the next count unmasked frames is compressed (RSV1). */
@@ -680,19 +705,19 @@ describe('publishing', () => {
         slowServer.close();
     }, 10000);
 
-    it('survives a dropped handler ending its socket during the 32-message overflow drain', async () => {
+    it('survives a dropped handler ending its socket during the overflow drain', async () => {
         let didDrop = false,
             drainApp = buildDrainApp((ws) => {
                 didDrop = true;
                 ws.end(1013);
-            }, 'd'.repeat(15000), 500),
+            }, 'd'.repeat(2000), 300),
             drainServer = listen(drainApp),
             paused = await connect(`${drainServer.url.replace('http', 'ws')}/drain`);
 
         paused.send('subscribe');
         await message(paused);
-        socketOf(paused).pause();
-        expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+        await backpressure(paused);
+        await overflow(drainServer.url);
         expect(didDrop).toBe(true);
         let fresh = await connect(`${drainServer.url.replace('http', 'ws')}/drain`);
 
@@ -715,7 +740,7 @@ describe('publishing', () => {
                     victimClosed = true;
                     subscribers[1].close();
                 }
-            }, 'd'.repeat(15000), 500),
+            }, 'd'.repeat(2000), 300),
             drainServer = listen(drainApp),
             paused = await connect(`${drainServer.url.replace('http', 'ws')}/drain`),
             victim = await connect(`${drainServer.url.replace('http', 'ws')}/drain`);
@@ -724,8 +749,8 @@ describe('publishing', () => {
         paused.send('subscribe');
         await message(victim);
         await message(paused);
-        socketOf(paused).pause();
-        expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+        await backpressure(paused);
+        await overflow(drainServer.url);
         expect(didDrop).toBe(true);
         let fresh = await connect(`${drainServer.url.replace('http', 'ws')}/drain`);
 
@@ -774,7 +799,7 @@ describe('publishing', () => {
                     didDrop = true;
                     ws.unsubscribe('drain');
                 }
-            }, 'd'.repeat(15000), 40, events),
+            }, 'd'.repeat(2000), 300, events),
             drainServer = listen(drainApp),
             clients: WebSocket[] = [];
 
@@ -783,7 +808,7 @@ describe('publishing', () => {
 
             clients.push(paused);
             await backpressure(paused);
-            expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+            await overflow(drainServer.url);
             expect(didDrop).toBe(true);
             expect(drainApp.numSubscribers('drain')).toBe(0);
             expect(events).toEqual(['drain:1:0', 'drain:0:1']);
@@ -805,14 +830,14 @@ describe('publishing', () => {
 
     it('survives a dropped handler unsubscribing itself while a sibling stays subscribed', async () => {
         let didDrop = false,
-            payload = 'd'.repeat(15000),
+            payload = 'd'.repeat(2000),
             events: string[] = [],
             drainApp = buildDrainApp((ws) => {
                 if (!didDrop) {
                     didDrop = true;
                     ws.unsubscribe('drain');
                 }
-            }, payload, 40, events),
+            }, payload, 300, events),
             drainServer = listen(drainApp),
             clients: WebSocket[] = [];
 
@@ -824,11 +849,11 @@ describe('publishing', () => {
 
             clients.push(paused);
             await backpressure(paused);
-            expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+            await overflow(drainServer.url);
             expect(didDrop).toBe(true);
             expect(drainApp.numSubscribers('drain')).toBe(1);
             expect(events).toEqual(['drain:1:0', 'drain:2:1', 'drain:1:2']);
-            expect(await receive(sibling, 40)).toEqual(Array(40).fill(payload));
+            expect(await receive(sibling, 300)).toEqual(Array(300).fill(payload));
         }
         finally {
             clients.forEach((ws) => {
@@ -872,13 +897,13 @@ describe('publishing', () => {
 
     it('orders a publish issued from dropped inside the overflow drain after the in-flight message', async () => {
         let didDrop = false,
-            payload = 'd'.repeat(15000),
+            payload = 'd'.repeat(2000),
             drainApp = buildDrainApp(() => {
                 if (!didDrop) {
                     didDrop = true;
                     drainApp.publish('drain', 'lag');
                 }
-            }, payload, 40),
+            }, payload, 300),
             drainServer = listen(drainApp),
             clients: WebSocket[] = [];
 
@@ -890,14 +915,14 @@ describe('publishing', () => {
 
             clients.push(paused);
             await backpressure(paused);
-            expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+            await overflow(drainServer.url);
             expect(didDrop).toBe(true);
             // The deferred 'lag' is delivered exactly once, after the in-flight batch, with no
-            // loss or duplication of the 40 flood messages (exact interleave index is timing-dependent).
-            let received = await receive(sibling, 41);
+            // loss or duplication of the 300 flood messages (exact interleave index is timing-dependent).
+            let received = await receive(sibling, 301);
 
             expect(received.filter((m) => m === 'lag')).toEqual(['lag']);
-            expect(received.filter((m) => m === payload)).toHaveLength(40);
+            expect(received.filter((m) => m === payload)).toHaveLength(300);
             expect(received.indexOf('lag')).toBeGreaterThan(0);
         }
         finally {
@@ -951,6 +976,88 @@ describe('publishing', () => {
         }, 20000);
     }
 
+    it('delivers everything once when dropped sends to subscribers that are still waiting for their messages', async () => {
+        let didDrop = false,
+            payload = 'd'.repeat(1024),
+            drainApp = buildDrainApp((ws, subscribers) => {
+                if (!didDrop) {
+                    didDrop = true;
+                    for (let subscriber of subscribers) {
+                        if (subscriber !== ws) { subscriber.send('direct'); }
+                    }
+                }
+            }, payload, 20),
+            drainServer = listen(drainApp),
+            clients: WebSocket[] = [];
+
+        try {
+            // Whichever way the subscribers are visited, the paused one has siblings after it.
+            for (let i = 0; i < 9; i++) { clients.push(await prime(drainServer.url)); }
+
+            let [paused] = clients.splice(4, 1);
+
+            await backpressure(paused);
+            clients.push(paused);
+            expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+            for (let sibling of clients.slice(0, 8)) {
+                expect(await receive(sibling, 21)).toEqual([...Array<string>(20).fill(payload), 'direct']);
+            }
+            expect(didDrop).toBe(true);
+            drainApp.publish('drain', 'final');
+            for (let sibling of clients.slice(0, 8)) { expect(await receive(sibling, 1)).toEqual(['final']); }
+        }
+        finally {
+            clients.forEach((ws) => {
+                socketOf(ws).resume();
+                ws.terminate();
+            });
+            drainServer.close();
+        }
+    }, 15000);
+
+    it('keeps the message handed to dropped intact while dropped sends to another subscriber', async () => {
+        let dropped: string[] = [],
+            payloads = Array.from({ length: 30 }, (_, i) => `${i}:`.padEnd(15000, 'd')),
+            sockets: UwsWebSocket<unknown>[] = [],
+            keepApp = App().ws('/', {
+                compression: false,
+                dropped: (_ws, data) => {
+                    // The last one that waits for the published messages, so nobody else holds on to them.
+                    sockets[1].send('direct');
+                    dropped.push(text(data));
+                },
+                maxBackpressure: 256 * 1024,
+                message: (ws) => {
+                    // Fills up the kernel, but stays below the limit.
+                    while (!ws.getBufferedAmount()) { ws.send('f'.repeat(64 * 1024)); }
+                    for (let payload of payloads) { keepApp.publish('topic', payload); }
+                    // Delivers what was published first, which goes over the limit.
+                    ws.send('last');
+                },
+                open: (ws) => {
+                    sockets.push(ws);
+                    ws.subscribe('topic');
+                }
+            }),
+            keepServer = listen(keepApp),
+            url = keepServer.url.replace('http', 'ws'),
+            paused = await connect(url),
+            sibling = await connect(url);
+
+        try {
+            socketOf(paused).pause();
+            paused.send('go');
+            expect(await bounded(receive(sibling, 31), 'sibling')).toEqual([...payloads, 'direct']);
+            expect(dropped.length).toBeGreaterThan(0);
+            expect(payloads).toContain(dropped[0]);
+        }
+        finally {
+            paused.terminate();
+            sibling.terminate();
+            keepServer.close();
+        }
+    }, 15000);
+
     it('applies a subscribe issued from dropped once the publish completes', async () => {
         let didDrop = false,
             events: string[] = [],
@@ -959,7 +1066,7 @@ describe('publishing', () => {
                     didDrop = true;
                     subscribers[1].subscribe('drain');
                 }
-            }, 'd'.repeat(15000), 40, events),
+            }, 'd'.repeat(2000), 300, events),
             drainServer = listen(drainApp),
             clients: WebSocket[] = [];
 
@@ -971,7 +1078,7 @@ describe('publishing', () => {
 
             clients.push(newcomer);
             await backpressure(paused);
-            expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
+            await overflow(drainServer.url);
             expect(didDrop).toBe(true);
             expect(drainApp.numSubscribers('drain')).toBe(2);
             expect(events).toEqual(['drain:1:0', 'drain:2:1']);
@@ -980,9 +1087,9 @@ describe('publishing', () => {
             // The newcomer can receive the remaining flood after the deferred subscribe.
             let received = '';
 
-            for (let i = 0; i <= 40 && received !== 'final'; i++) {
+            for (let i = 0; i <= 300 && received !== 'final'; i++) {
                 received = (await message(newcomer)).data.toString();
-                expect(['d'.repeat(15000), 'final']).toContain(received);
+                expect(['d'.repeat(2000), 'final']).toContain(received);
             }
             expect(received).toBe('final');
         }

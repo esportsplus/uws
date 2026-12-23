@@ -345,11 +345,13 @@ interface WebSocketBehavior<UserData> {
     /** Handler for when WebSocket backpressure drains. Check ws.getBufferedAmount(). */
     drain?: (ws: WebSocket<UserData>) => void;
     /** Handler for a dropped WebSocket message. Messages can be dropped due to specified backpressure settings.
+     * Published messages are delivered together. If one of them is dropped, this is called for that one only, and the ones after it are dropped too.
      * May subscribe, unsubscribe, publish, end or close. A subscribe/unsubscribe of the topic currently being published, and any publish issued while a publish or drain is in progress, take effect when that publish or drain completes, in call order. */
     dropped?: (ws: WebSocket<UserData>, message: ArrayBuffer, isBinary: boolean) => void | Promise<void>;
     /** Maximum number of seconds that may pass without sending or receiving a message. Disable by using 0. Defaults to 120. */
     idleTimeout?: number;
-    /** Maximum length of allowed backpressure per socket when publishing or sending messages. Defaults to 64 * 1024. */
+    /** Maximum length of allowed backpressure per socket when publishing or sending messages. Defaults to 64 * 1024.
+     * Checked before a write, so what is buffered can exceed it by one message, or by 64 KB of published messages. */
     maxBackpressure?: number;
     /** Maximum number of minutes a WebSocket may be connected before being closed by the server. 0 disables the feature. Valid values are 0 and 1-239. */
     maxLifetime?: number;

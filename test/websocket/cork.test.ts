@@ -53,4 +53,30 @@ describe('corking', () => {
         await done;
         server.close();
     });
+
+    it('delivers everything published in one go with one write', async () => {
+        let app = SSLApp({ cert_file_name: '.tmp/cert.pem', key_file_name: '.tmp/key.pem' }).ws('/', {
+                open: (ws) => {
+                    ws.subscribe('topic');
+                }
+            }),
+            server = listen(app, { secure: true }),
+            ws = await connect(`wss://127.0.0.1:${server.port}/`, { rejectUnauthorized: false }),
+            reads = 0;
+
+        (ws as typeof ws & { _socket: Socket })._socket.on('data', () => { reads++; });
+
+        for (let i = 0; i < 500; i++) {
+            app.publish('topic', `published ${i}`);
+        }
+
+        for (let i = 0; i < 500; i++) {
+            expect((await message(ws)).data.toString()).toBe(`published ${i}`);
+        }
+
+        // All of it fits in one TLS record.
+        expect(reads).toBe(1);
+        ws.terminate();
+        server.close();
+    });
 });

@@ -336,44 +336,12 @@ public:
         /* If we don't have a TopicTree yet, create one now */
         if (!topicTree) {
 
-            bool needsUncork = false;
-            topicTree = new TopicTree<TopicTreeMessage, TopicTreeBigMessage>([needsUncork](Subscriber *s, TopicTreeMessage &message, TopicTree<TopicTreeMessage, TopicTreeBigMessage>::IteratorFlags flags) mutable {
+            topicTree = new TopicTree<TopicTreeMessage, TopicTreeBigMessage>([](Subscriber *s, TopicTreeMessage::Queue &queue, const std::vector<Subscriber::Run> &runs) {
                 /* Subscriber's user is the socket */
                 /* Unfortunately we need to cast is to PerSocketData = int
                  * since many different WebSocketContexts use the same
                  * TopicTree now */
-                auto *ws = (WebSocket<SSL, true, int> *) s->user;
-
-                /* If this is the first message we try and cork */
-                if (flags & TopicTree<TopicTreeMessage, TopicTreeBigMessage>::IteratorFlags::FIRST) {
-                    if (ws->canCork() && !ws->isCorked()) {
-                        ((AsyncSocket<SSL> *)ws)->cork();
-                        needsUncork = true;
-                    }
-                }
-
-                /* If we ever overstep maxBackpresure, exit immediately */
-                if (WebSocket<SSL, true, int>::SendStatus::DROPPED == ws->send(message.message, (OpCode)message.opCode, message.compress, true, &message.compressed)) {
-                    if (needsUncork) {
-                        ((AsyncSocket<SSL> *)ws)->uncork();
-                        needsUncork = false;
-                    }
-                    /* Stop draining */
-                    return true;
-                }
-
-                /* If this is the last message we uncork if we are corked */
-                if (flags & TopicTree<TopicTreeMessage, TopicTreeBigMessage>::IteratorFlags::LAST) {
-                    /* We should not uncork in all cases? */
-                    if (needsUncork) {
-                        ((AsyncSocket<SSL> *)ws)->uncork();
-                        /* The next drain may find its socket corked by someone else, who then does the uncorking */
-                        needsUncork = false;
-                    }
-                }
-
-                /* Success */
-                return false;
+                ((WebSocket<SSL, true, int> *) s->user)->sendPublished(queue, runs);
             });
 
             /* And hook it up with the loop */
