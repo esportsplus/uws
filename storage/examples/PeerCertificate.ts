@@ -14,7 +14,9 @@ const caCertPem = fs.readFileSync(certificatePath, 'utf8');
 const app = uWS.SSLApp({
   cert_file_name: certificatePath,
   key_file_name: keyPath,
-  ca_file_name: certificatePath
+  ca_file_name: certificatePath,
+  /* Without this, clients that send no certificate are refused. */
+  reject_unauthorized: false
 }).get('/*', (res) => {
   const clientCert = res.getX509Certificate();
 

@@ -92,7 +92,7 @@ struct us_socket_context_options_t {
     int ssl_prefer_low_memory_usage; /* Todo: rename to prefer_low_memory_usage and apply for TCP as well */
     const char *ca_pem;              /* in-memory PEM CA bundle; alternative/addition to ca_file_name (client) */
     int client_mode;                 /* 0 = server context (default, today's behaviour), 1 = client context */
-    int reject_unauthorized;         /* client only; 1 = SSL_VERIFY_PEER, 0 = SSL_VERIFY_NONE */
+    int reject_unauthorized;         /* client: 1 = SSL_VERIFY_PEER, 0 = SSL_VERIFY_NONE; server with ca_file_name: 1 = a client certificate is required, 0 = optional */
 };
 
 /* Return 15-bit timestamp for this context */

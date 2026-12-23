@@ -18,6 +18,7 @@ void *sni_find(void *sni, const char *hostname);
 #include <openssl/ssl.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <openssl/dh.h>
 #include <openssl/x509.h>
 #include <openssl/pem.h>
@@ -606,6 +607,16 @@ void free_ssl_context(SSL_CTX *ssl_context) {
     SSL_CTX_free(ssl_context);
 }
 
+/* Asks clients for a certificate. A session only resumes where its client was verified: tickets of all server names
+ * share a key, so without an id of its own a context would accept the sessions of one with another CA, or none */
+static int verify_clients(SSL_CTX *ssl_context, int mode) {
+    unsigned char id[SSL_MAX_SID_CTX_LENGTH];
+
+    SSL_CTX_set_verify(ssl_context, mode, NULL);
+
+    return RAND_bytes(id, sizeof(id)) == 1 && SSL_CTX_set_session_id_context(ssl_context, id, sizeof(id)) == 1;
+}
+
 /* This function should take any options and return SSL_CTX - which has to be free'd with
  * our destructor function - free_ssl_context() */
 SSL_CTX *create_ssl_context_from_options(struct us_socket_context_options_t options) {
@@ -706,7 +717,11 @@ SSL_CTX *create_ssl_context_from_options(struct us_socket_context_options_t opti
                 free_ssl_context(ssl_context);
                 return NULL;
             }
-            SSL_CTX_set_verify(ssl_context, SSL_VERIFY_PEER, NULL);
+            /* A client without a certificate is refused too, unless reject_unauthorized is 0 */
+            if (!verify_clients(ssl_context, SSL_VERIFY_PEER | (options.reject_unauthorized ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0))) {
+                free_ssl_context(ssl_context);
+                return NULL;
+            }
         }
 
         if (options.dh_params_file_name) {
@@ -791,6 +806,21 @@ int us_internal_ssl_socket_context_add_server_name_with_status(struct us_interna
         return -1;
     }
 
+    /* A server name without a CA of its own asks for the same client certificates as the app */
+    int verify_mode = SSL_CTX_get_verify_mode(context->ssl_context);
+    if (!options.ca_file_name && verify_mode != SSL_VERIFY_NONE) {
+        X509_STORE *store = SSL_CTX_get_cert_store(context->ssl_context);
+
+        X509_STORE_up_ref(store);
+        SSL_CTX_set_cert_store(ssl_context, store);
+        SSL_CTX_set_client_CA_list(ssl_context, SSL_dup_CA_list(SSL_CTX_get_client_CA_list(context->ssl_context)));
+
+        if (!verify_clients(ssl_context, verify_mode)) {
+            free_ssl_context(ssl_context);
+            return -1;
+        }
+    }
+
     /* Attach the user data to this context */
     SSL_CTX_set_ex_data(ssl_context, 0, user);
 
@@ -850,6 +880,8 @@ int sni_cb(SSL *ssl, int *al, void *arg) {
             SSL_CTX *resolved_ssl_context = resolve_context((struct us_internal_ssl_socket_context_t *) arg, hostname);
             if (resolved_ssl_context) {
                 SSL_set_SSL_CTX(ssl, resolved_ssl_context);
+                /* Not part of what SSL_set_SSL_CTX switches */
+                SSL_set_verify(ssl, SSL_CTX_get_verify_mode(resolved_ssl_context), NULL);
             } else {
                 /* Call a blocking callback notifying of missing context */
             }

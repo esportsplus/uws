@@ -13,12 +13,16 @@ const OPTIONS = {
     passphrase: '1234'
 };
 const TEST_CA = '.tmp/test-ca/ca.pem';
+const TRUSTED_CLIENT = {
+    cert: '.tmp/test-ca/client.pem',
+    key: '.tmp/test-ca/client.key'
+};
 const UNTRUSTED_CLIENT = {
     cert: '.tmp/cert.pem',
     key: '.tmp/key.pem',
     passphrase: '1234'
 };
-type ClientCertificate = Partial<typeof UNTRUSTED_CLIENT>;
+type ClientCertificate = Partial<typeof UNTRUSTED_CLIENT> & { servername?: string };
 
 const missingServerNameThrowChildScript = `
 import { request } from 'node:https';
@@ -90,6 +94,34 @@ function rejectedTls11(port: number): Promise<Error> {
     });
 }
 
+// One request on a connection of its own, optionally resuming the TLS session of an earlier one.
+function session(port: number, maxVersion: 'TLSv1.2' | 'TLSv1.3', { certificate = true, resume, servername }: { certificate?: boolean; resume?: Buffer; servername?: string } = {}): Promise<{ reused: boolean; session: Buffer; status: string }> {
+    return new Promise((resolve, reject) => {
+        let latest: Buffer | undefined,
+            socket = tlsConnect({
+                cert: certificate ? readFileSync(TRUSTED_CLIENT.cert) : undefined,
+                host: '127.0.0.1',
+                key: certificate ? readFileSync(TRUSTED_CLIENT.key) : undefined,
+                maxVersion,
+                port,
+                rejectUnauthorized: false,
+                servername,
+                session: resume
+            }, () => socket.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+
+        socket.setTimeout(2000, () => socket.destroy(new Error('TLS request timed out')));
+        socket.on('error', reject);
+        socket.on('session', (value) => { latest = value; });
+        socket.once('data', (chunk) => {
+            let reused = socket.isSessionReused(),
+                status = chunk.toString().split('\r\n')[0]!;
+
+            socket.destroy();
+            resolve({ reused, session: latest ?? resume ?? Buffer.alloc(0), status });
+        });
+    });
+}
+
 
 describe('https', () => {
     it('serves requests over tls', async () => {
@@ -125,18 +157,87 @@ describe('https', () => {
         server.close();
     });
 
-    it('requests and verifies optional client certificates', async () => {
+    it('requires a trusted client certificate when given a ca', async () => {
+        let app = SSLApp({ ...OPTIONS, ca_file_name: TEST_CA }).get('/*', (res) => {
+                res.end(res.getX509Certificate());
+            }),
+            // Only a TLS rejection/reset counts; a deadline or local PEM parsing error must fail.
+            rejected = { code: expect.stringMatching(/^(ERR_SSL_|EPROTO$|ECONNRESET$)/) as unknown };
+
+        // A server name with options of its own does not open a way around it
+        app.addServerName('sni.test', OPTIONS);
+        app.domain('sni.test').get('/*', (res) => { res.end('sni'); });
+
+        let server = listen(app, { secure: true });
+
+        try {
+            await expect(requestWithCertificate(`${server.url}/`)).rejects.toMatchObject(rejected);
+            await expect(requestWithCertificate(`${server.url}/`, UNTRUSTED_CLIENT)).rejects.toMatchObject(rejected);
+            await expect(requestWithCertificate(`${server.url}/`, { servername: 'sni.test' })).rejects.toMatchObject(rejected);
+            expect(await requestWithCertificate(`${server.url}/`, TRUSTED_CLIENT)).toContain('BEGIN CERTIFICATE');
+            expect(await requestWithCertificate(`${server.url}/`, { ...TRUSTED_CLIENT, servername: 'sni.test' })).toBe('sni');
+        }
+        finally {
+            server.close();
+        }
+    });
+
+    it('resumes the sessions of verified clients', async () => {
         let server = listen(SSLApp({ ...OPTIONS, ca_file_name: TEST_CA }).get('/*', (res) => {
+            res.end('secure');
+        }), { secure: true });
+
+        try {
+            for (let maxVersion of ['TLSv1.2', 'TLSv1.3'] as const) {
+                let first = await session(server.port, maxVersion),
+                    second = await session(server.port, maxVersion, { resume: first.session });
+
+                expect([maxVersion, first.reused, second.reused, second.status]).toEqual([maxVersion, false, true, 'HTTP/1.1 200 OK']);
+            }
+        }
+        finally {
+            server.close();
+        }
+    });
+
+    it('requires a client certificate for a server name with a ca of its own', async () => {
+        let app = SSLApp(OPTIONS).get('/*', (res) => { res.end('open'); });
+
+        app.addServerName('sni.test', { ...OPTIONS, ca_file_name: TEST_CA });
+        app.domain('sni.test').get('/*', (res) => { res.end('sni'); });
+
+        let server = listen(app, { secure: true });
+
+        try {
+            expect(await requestWithCertificate(`${server.url}/`)).toBe('open');
+            expect(await requestWithCertificate(`${server.url}/`, { ...TRUSTED_CLIENT, servername: 'sni.test' })).toBe('sni');
+            await expect(requestWithCertificate(`${server.url}/`, { servername: 'sni.test' })).rejects.toThrow();
+
+            // Nor does a session of the open server name get in
+            for (let maxVersion of ['TLSv1.2', 'TLSv1.3'] as const) {
+                let open = await session(server.port, maxVersion, { certificate: false }),
+                    again = await session(server.port, maxVersion, { certificate: false, resume: open.session });
+
+                expect([maxVersion, again.reused]).toEqual([maxVersion, true]);
+                await expect(session(server.port, maxVersion, { certificate: false, resume: open.session, servername: 'sni.test' })).rejects.toThrow();
+            }
+        }
+        finally {
+            server.close();
+        }
+    });
+
+    it('accepts clients without a certificate when it is optional', async () => {
+        let server = listen(SSLApp({ ...OPTIONS, ca_file_name: TEST_CA, reject_unauthorized: false }).get('/*', (res) => {
             res.end(res.getX509Certificate());
         }), { secure: true });
 
         try {
-            // ca_file_name enables SSL_VERIFY_PEER, not SSL_VERIFY_FAIL_IF_NO_PEER_CERT.
             expect(await requestWithCertificate(`${server.url}/`)).toBe('');
-            // Only a TLS rejection/reset counts; a deadline or local PEM parsing error must fail.
             await expect(requestWithCertificate(`${server.url}/`, UNTRUSTED_CLIENT)).rejects.toMatchObject({
                 code: expect.stringMatching(/^(ERR_SSL_|EPROTO$|ECONNRESET$)/) as unknown
             });
+            expect(await requestWithCertificate(`${server.url}/`, TRUSTED_CLIENT)).toContain('BEGIN CERTIFICATE');
             // A fresh connection must still reach the handler after the rejected peer.
             expect(await requestWithCertificate(`${server.url}/`)).toBe('');
         }
@@ -144,11 +245,6 @@ describe('https', () => {
             server.close();
         }
     });
-
-    // scripts/gen-test-certs.sh gives localhost/loopback only serverAuth, not clientAuth.
-    // Skip the non-empty getX509Certificate assertion until a clientAuth fixture exists;
-    // generating one here would require an external OpenSSL CLI unavailable on some hosts.
-    it.skip('returns a non-empty certificate for a valid optional client certificate', () => {});
 
     it('accepts an unused passphrase for an unencrypted private key', async () => {
         // .tmp/key.pem is BEGIN PRIVATE KEY, not ENCRYPTED PRIVATE KEY: the password

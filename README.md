@@ -96,10 +96,13 @@ SSLApp({ cert_file_name: 'cert.pem', key_file_name: 'key.pem' });
 
 Use `addServerName` to serve other domains with certificates of their own.
 
+`SSLApp({ ca_file_name })` turns on mutual TLS: the handshake is refused unless the client has a certificate signed by a CA in that PEM file, for server names added with `addServerName` too, unless they are given a `ca_file_name` of their own. An empty string leaves it off. Pass `reject_unauthorized: false` to also accept clients that send no certificate, and tell them apart with `res.getX509Certificate()`.
+
 ## Behind Cloudflare
 
 - **Set `keepAliveTimeout: 920`** in `App()` or `SSLApp()`. This is how many seconds a connection may wait for its next request, from 8 to 960. Cloudflare reuses connections for up to 900 seconds, so this saves TLS handshakes and avoids closing a connection just as it is reused. Keep the default of 10 if clients connect directly, as every idle connection costs memory. New connections and slow or stalled requests always get 10 seconds.
-- **Read the visitor's IP from `req.getHeader('cf-connecting-ip')`.** `res.getRemoteAddressAsText()` returns Cloudflare's. Anyone who can reach the server directly can forge this header, so only accept connections from Cloudflare.
+- **Read the visitor's IP from `req.getHeader('cf-connecting-ip')`.** `res.getRemoteAddressAsText()` returns Cloudflare's. Anyone who can reach the server directly can forge this header, so the next point matters.
+- **Only accept connections from Cloudflare** by turning on its Authenticated Origin Pulls with a certificate of your own, and passing the CA that signed it as `ca_file_name`. The certificate that Cloudflare uses by default is shared by all its customers, so it does not prove that a request came through your account.
 
 ## WebSocket client
 

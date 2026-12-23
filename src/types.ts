@@ -2,6 +2,8 @@
  * These are options passed directly to uSockets, C layer.
  */
 interface AppOptions {
+    /** PEM CA bundle for client certificates (mutual TLS). When set, SSLApp refuses the handshake of every client
+     * without a certificate signed by one of them. An empty string is the same as leaving it out. */
     ca_file_name?: RecognizedString;
     cert_file_name?: RecognizedString;
     dh_params_file_name?: RecognizedString;
@@ -15,6 +17,8 @@ interface AppOptions {
      * A separate, fixed cap of 98 headers also yields 431 and is not affected by this option. */
     maxHeaderSize?: number;
     passphrase?: RecognizedString;
+    /** Only with ca_file_name: false also accepts clients that send no certificate; check res.getX509Certificate(). Defaults to true. */
+    reject_unauthorized?: boolean;
     ssl_ciphers?: RecognizedString;
     /** This translates to SSL_MODE_RELEASE_BUFFERS */
     ssl_prefer_low_memory_usage?: boolean;

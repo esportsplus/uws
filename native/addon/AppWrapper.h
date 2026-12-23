@@ -859,8 +859,8 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
     /* Read the options object if any */
     uWS::SocketContextOptions options = {};
     thread_local std::string keyFileName, certFileName, passphrase, dhParamsFileName, caFileName, sslCiphers, caPem;
-    /* Client contexts verify by default (SSL_VERIFY_PEER). Only consulted by openssl.c when client_mode
-     * is set (by the WebSocketClient/SSLWebSocketClient wrapper), so this is inert for server App()/SSLApp(). */
+    /* Verify by default: the server's certificate in WebSocketClient/SSLWebSocketClient, and with ca_file_name the client's
+     * certificate in SSLApp(). Inert for a server without ca_file_name. */
     options.reject_unauthorized = 1;
     if (args.Length() > index && !args[index]->IsUndefined() && !args[index]->IsNull()) {
 
@@ -960,8 +960,8 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
             options.ca_pem = caPem.c_str();
         }
 
-        /* reject_unauthorized: client-only cert/hostname verification toggle (default true above). Only
-         * consulted by openssl.c under client_mode, so harmless for server contexts. */
+        /* reject_unauthorized: verification toggle (default true above). In a server, false makes the client
+         * certificate that ca_file_name asks for optional. */
         Local<Value> rejectUnauthorizedValue;
         if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "reject_unauthorized", NewStringType::kNormal).ToLocalChecked()).ToLocal(&rejectUnauthorizedValue)) { return {}; }
         if (!rejectUnauthorizedValue->IsUndefined()) {

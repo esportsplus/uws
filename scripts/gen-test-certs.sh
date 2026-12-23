@@ -33,6 +33,7 @@ make_leaf() {
     local name="$1"
     local subject="$2"
     local san="$3"
+    local usage="${4:-serverAuth}"
     local extfile
 
     extfile="$(mktemp)"
@@ -40,7 +41,7 @@ make_leaf() {
     printf '%s\n' \
         'basicConstraints=critical,CA:FALSE' \
         'keyUsage=critical,digitalSignature,keyEncipherment' \
-        'extendedKeyUsage=serverAuth' \
+        "extendedKeyUsage=$usage" \
         "subjectAltName=$san" > "$extfile"
 
     openssl genrsa -out "$ca_dir/$name.key" 2048
@@ -53,4 +54,5 @@ make_leaf() {
 
 make_leaf localhost '/CN=localhost' 'DNS:localhost'
 make_leaf loopback '/CN=loopback' 'IP:127.0.0.1,IP:::1,DNS:localhost'
+make_leaf client '/CN=client' 'DNS:client' clientAuth
 rm -f "$ca_dir/ca.srl"

@@ -53,7 +53,7 @@ namespace uWS {
         int ssl_prefer_low_memory_usage = 0;
         const char *ca_pem = nullptr;         /* in-memory PEM CA bundle; alternative to ca_file_name (client) */
         int client_mode = 0;                  /* 0 = server context, 1 = client context */
-        int reject_unauthorized = 0;          /* client only; 1 = SSL_VERIFY_PEER, 0 = SSL_VERIFY_NONE */
+        int reject_unauthorized = 0;          /* see us_socket_context_options_t; the addon defaults it to 1 */
 
         /* Conversion operator used internally */
         operator struct us_socket_context_options_t() const {
