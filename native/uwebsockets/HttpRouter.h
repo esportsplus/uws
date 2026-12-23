@@ -37,28 +37,37 @@ private:
     int urlSegmentTop;
     bool urlTooLong;
 
+    /* In the order they are tried */
+    enum Kind : unsigned char { STATIC, PARAMETER, WILDCARD };
+
     /* The matching tree */
     struct Node {
         std::string name;
         std::vector<std::unique_ptr<Node>> children;
         std::vector<uint32_t> handlers;
         bool isHighPriority;
+        Kind kind;
 
-        Node(std::string name) : name(name) {}
+        Node(std::string name, bool isHighPriority = false) : name(name), isHighPriority(isHighPriority),
+            kind(name.starts_with(':') ? PARAMETER : name.starts_with('*') ? WILDCARD : STATIC) {}
     } root = {"rootNode"};
 
-    /* Sort wildcards after alphanum */
-    int lexicalOrder(std::string &name) {
-        if (!name.length()) {
-            return 2;
+    /* Children are sorted by priority, then by kind, and the static ones by name so that they can be searched */
+    static bool isBefore(const Node &node, bool isHighPriority, Kind kind, std::string_view name) {
+        if (node.isHighPriority != isHighPriority) {
+            return node.isHighPriority;
         }
-        if (name[0] == ':') {
-            return 1;
+        if (node.kind != kind) {
+            return node.kind < kind;
         }
-        if (name[0] == '*') {
-            return 0;
-        }
-        return 2;
+        return kind == STATIC && node.name < name;
+    }
+
+    /* First child that is not before the given one */
+    static auto findChild(Node *parent, bool isHighPriority, Kind kind, std::string_view name) {
+        return std::partition_point(parent->children.begin(), parent->children.end(), [&](const std::unique_ptr<Node> &node) {
+            return isBefore(*node, isHighPriority, kind, name);
+        });
     }
 
     /* Advance from parent to child, adding child if necessary */
@@ -70,16 +79,11 @@ private:
         }
 
         /* Insert sorted, but keep order if parent is root (we sort methods by priority elsewhere) */
-        std::unique_ptr<Node> newNode(new Node(child));
-        newNode->isHighPriority = isHighPriority;
-        return parent->children.emplace(std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [parent, this](auto &a, auto &b) {
-
-            if (a->isHighPriority != b->isHighPriority) {
-                return a->isHighPriority;
-            }
-
-            return b->name.length() && (parent != &root) && (lexicalOrder(b->name) < lexicalOrder(a->name));
-        }), std::move(newNode))->get();
+        std::unique_ptr<Node> newNode(new Node(child, isHighPriority));
+        auto position = parent == &root ? parent->children.end() : std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [](auto &a, auto &b) {
+            return isBefore(*a, b->isHighPriority, b->kind, b->name);
+        });
+        return parent->children.insert(position, std::move(newNode))->get();
     }
 
     /* Basically a pre-allocated stack */
@@ -170,25 +174,36 @@ private:
             return false;
         }
 
-        for (auto &p : parent->children) {
-            if (p->name.length() && p->name[0] == '*') {
-                /* Wildcard match (can be seen as a shortcut) */
-                for (uint32_t handler : p->handlers) {
-                    if (handlers[handler & HANDLER_MASK](this)) {
+        auto &children = parent->children;
+        for (bool isHighPriority : {true, false}) {
+            /* Usually all children are of one priority */
+            if (children.empty() || (isHighPriority ? !children.front()->isHighPriority : children.back()->isHighPriority)) {
+                continue;
+            }
+
+            /* Static match */
+            auto it = findChild(parent, isHighPriority, STATIC, segment);
+            if (it != children.end() && (*it)->isHighPriority == isHighPriority && (*it)->kind == STATIC && (*it)->name == segment) {
+                if (executeHandlers(it->get(), urlSegment + 1, userData)) {
+                    return true;
+                }
+            }
+
+            for (it = findChild(parent, isHighPriority, PARAMETER, {}); it != children.end() && (*it)->isHighPriority == isHighPriority; ++it) {
+                if ((*it)->kind == WILDCARD) {
+                    /* Wildcard match (can be seen as a shortcut) */
+                    for (uint32_t handler : (*it)->handlers) {
+                        if (handlers[handler & HANDLER_MASK](this)) {
+                            return true;
+                        }
+                    }
+                } else if (segment.length()) {
+                    /* Parameter match */
+                    routeParameters.push(segment);
+                    if (executeHandlers(it->get(), urlSegment + 1, userData)) {
                         return true;
                     }
-                }
-            } else if (p->name.length() && p->name[0] == ':' && segment.length()) {
-                /* Parameter match */
-                routeParameters.push(segment);
-                if (executeHandlers(p.get(), urlSegment + 1, userData)) {
-                    return true;
-                }
-                routeParameters.pop();
-            } else if (p->name == segment) {
-                /* Static match */
-                if (executeHandlers(p.get(), urlSegment + 1, userData)) {
-                    return true;
+                    routeParameters.pop();
                 }
             }
         }
