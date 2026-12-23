@@ -1,5 +1,3 @@
-#ifndef LIBUS_USE_IO_URING
-
 #include "libusockets.h"
 #include "internal/internal.h"
 #include <stdlib.h>
@@ -450,4 +448,3 @@ void *us_loop_ext(struct us_loop_t *loop) {
     return loop + 1;
 }
 
-#endif

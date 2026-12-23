@@ -1,5 +1,3 @@
-#ifndef LIBUS_USE_IO_URING
-
 #include "libusockets.h"
 #include "internal/internal.h"
 
@@ -541,4 +539,3 @@ void us_internal_connect_request_orphan(struct us_connect_request_t *r) {
     request_free(r);
 }
 
-#endif

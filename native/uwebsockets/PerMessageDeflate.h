@@ -45,38 +45,13 @@ namespace uWS {
     };
 }
 
-#if !defined(UWS_NO_ZLIB) && !defined(UWS_MOCK_ZLIB)
 #include <zlib.h>
-#endif
 
 #include <string>
 #include <optional>
 
-#ifdef UWS_USE_LIBDEFLATE
-#include "libdeflate.h"
-#include <cstring>
-#endif
-
 namespace uWS {
 
-/* Do not compile this module if we don't want it */
-#if defined(UWS_NO_ZLIB) || defined(UWS_MOCK_ZLIB)
-struct ZlibContext {};
-struct InflationStream {
-    std::optional<std::string_view> inflate(ZlibContext * /*zlibContext*/, std::string_view compressed, size_t maxPayloadLength, bool /*reset*/) {
-        return compressed.substr(0, std::min(maxPayloadLength, compressed.length()));
-    }
-    InflationStream(CompressOptions /*compressOptions*/) {
-    }
-};
-struct DeflationStream {
-    std::string_view deflate(ZlibContext * /*zlibContext*/, std::string_view raw, bool /*reset*/) {
-        return raw;
-    }
-    DeflationStream(CompressOptions /*compressOptions*/) {
-    }
-};
-#else
 
 #define LARGE_BUFFER_SIZE 1024 * 16 // todo: fix this
 
@@ -89,29 +64,16 @@ struct ZlibContext {
     char *deflationBuffer;
     char *inflationBuffer;
 
-#ifdef UWS_USE_LIBDEFLATE
-    libdeflate_decompressor *decompressor;
-    libdeflate_compressor *compressor;
-#endif
-
     ZlibContext() {
         deflationBuffer = (char *) malloc(LARGE_BUFFER_SIZE);
         inflationBuffer = (char *) malloc(LARGE_BUFFER_SIZE);
 
-#ifdef UWS_USE_LIBDEFLATE
-        decompressor = libdeflate_alloc_decompressor();
-        compressor = libdeflate_alloc_compressor(6);
-#endif
     }
 
     ~ZlibContext() {
         free(deflationBuffer);
         free(inflationBuffer);
 
-#ifdef UWS_USE_LIBDEFLATE
-        libdeflate_free_decompressor(decompressor);
-        libdeflate_free_compressor(compressor);
-#endif
     }
 };
 
@@ -209,27 +171,6 @@ struct InflationStream {
             return std::nullopt;
         }
 
-#ifdef UWS_USE_LIBDEFLATE
-        if (reset) {
-            /* Try fast path first (assuming single DEFLATE block and shared compressor aka reset = true) */
-            size_t written = 0, consumed;
-            zlibContext->dynamicInflationBuffer.clear();
-            zlibContext->dynamicInflationBuffer.reserve(maxPayloadLength);
-
-            ((char *)compressed.data())[0] |= 0x1; // BFINAL = 1
-            libdeflate_result res = libdeflate_deflate_decompress_ex(zlibContext->decompressor, compressed.data(), compressed.length(), zlibContext->dynamicInflationBuffer.data(), maxPayloadLength, &consumed, &written);
-    
-            /* Still not entirely sure why 1 extra zero byte is optional and ignored by both zlib and libdeflate in some cases */
-            /* Minimal reproducer is load_test.c with 102 byte message size. It should be tested with Chrome at various message sizes as well. */
-            if (res == 0 && (consumed == compressed.length() || (consumed + 1 == compressed.length() && compressed[consumed] == '\0'))) {
-                return std::string_view(zlibContext->dynamicInflationBuffer.data(), written);
-            } else {
-                /* We can only end up here if the first DEFLATE block was not the last, so mark it as such */
-                ((char *)compressed.data())[0] &= ~0x1; // BFINAL = 0
-            }
-        }
-#endif
-
         /* Save off the bytes we're about to overwrite */
         char* tailLocation = (char*)compressed.data() + compressed.length();
         char preTailBytes[4];
@@ -257,7 +198,6 @@ struct InflationStream {
             }
 
             zlibContext->dynamicInflationBuffer.append(zlibContext->inflationBuffer, LARGE_BUFFER_SIZE - inflationStream.avail_out);
-
 
         } while (inflationStream.avail_out == 0 && zlibContext->dynamicInflationBuffer.length() <= maxPayloadLength);
 
@@ -292,8 +232,6 @@ struct InflationStream {
     }
 
 };
-
-#endif
 
 }
 

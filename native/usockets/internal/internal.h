@@ -14,8 +14,6 @@
 // fail surprisingly.
 #include <stdint.h>
 
-#ifndef LIBUS_USE_IO_URING
-
 #ifdef LIBUS_USE_LIBUV
 #include "internal/eventing/libuv.h"
 #endif
@@ -131,8 +129,6 @@ struct us_socket_context_t {
     /* Intrusive head of the in-flight connect requests owned by this context (connect.c). */
     struct us_connect_request_t *head_connect_requests;
 };
-
-#endif
 
 /* Internal SSL interface */
 #ifndef LIBUS_NO_SSL
