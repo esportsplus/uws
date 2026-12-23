@@ -23,9 +23,6 @@ type Row = {
 };
 
 
-/* Deltas within this band are treated as noise, not signal. */
-const NOISE = 3;
-
 const METRICS: { key: string; path: (r: Report) => Metric }[] = [
     { key: 'http req/s', path: (r) => r.http.reqPerSec },
     { key: 'http throughput MB/s', path: (r) => r.http.throughputMBps },
@@ -34,6 +31,7 @@ const METRICS: { key: string; path: (r: Report) => Metric }[] = [
 ];
 
 
+/** Only calls it a difference if every sample of one is above every sample of the other. */
 function row(key: string, a: Metric, b: Metric): Row {
     let delta = a.median === 0 ? 0 : ((b.median - a.median) / a.median) * 100;
 
@@ -42,7 +40,7 @@ function row(key: string, a: Metric, b: Metric): Row {
         'B (median)': b.median,
         'delta %': `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}`,
         metric: key,
-        verdict: Math.abs(delta) < NOISE ? 'noise' : delta > 0 ? 'faster' : 'SLOWER'
+        verdict: b.min > a.max ? 'faster' : b.max < a.min ? 'SLOWER' : 'same'
     };
 }
 

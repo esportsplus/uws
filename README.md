@@ -76,6 +76,13 @@ These settings are per route:
 | `idleTimeout` | 120 seconds | Pings are sent automatically to keep healthy connections open |
 | `compression` | `true` | See below |
 
+### Sending a lot
+
+Every write to a socket costs far more than the message in it, so send several messages with one write:
+
+- **In a handler** this is automatic. In a timer or after an `await`, wrap the sends to one socket: `ws.cork(() => { for (let message of messages) { ws.send(message); } })`.
+- **What is published in one go** is written together. If a topic gets a steady stream of small messages and may lag a little, collect them and publish them every 20 to 100 ms.
+
 ### Compression
 
 There is nothing to configure. It is used with every client that supports it, and needs no compression memory per connection.
@@ -168,7 +175,7 @@ native/uwebsockets/    HTTP, WebSocket, topics and routing (C++)
 native/usockets/       event loop, sockets and TLS (C)
 src/                   TypeScript entry point and types
 src/native.ts          downloads BoringSSL and the Node headers, compiles dist/*.node
-test/                  tests, plus Autobahn and Hammer scripts
+test/                  tests, plus the Autobahn servers and client
 bench/                 benchmarks
 storage/examples/      examples
 ```
@@ -199,11 +206,19 @@ pnpm smoke
 ### Bench
 
 ```
-pnpm bench:http      # against node:http
-pnpm bench:ws
+pnpm bench:cpu       # CPU time the server spends per request, message or delivery
+pnpm bench:http      # requests per second, against node:http
+pnpm bench:ws        # messages per second
+pnpm bench:ws-client
 ```
 
-Both accept `--connections=`, `--duration=`, `--pipelining=`, `--servers=`, `--size=` and `--workers=`.
+Use `bench:cpu` to see what a change does. The others mostly measure the benchmark's own clients, which are slower than the server. Build before the change, copy `dist/*.node` somewhere, build again and pass the copy: runs of the two alternate, and only a difference larger than the variation between runs is reported.
+
+```
+pnpm bench:cpu --before=old/uws_linux_x64_147.node
+```
+
+It needs the test certificates (`pnpm certs`) and also accepts `--reps=`, `--duration=` and `--only=`, which is part of a name. The others accept `--connections=`, `--duration=`, `--pipelining=`, `--servers=`, `--size=` and `--workers=`.
 
 ### Release
 

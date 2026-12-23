@@ -36,9 +36,11 @@
         "url": "https://github.com/esportsplus/uws"
     },
     "scripts": {
-        "bench": "tsx bench/http/http.bench.ts && tsx bench/ws/ws.bench.ts",
+        "bench": "pnpm bench:http && pnpm bench:ws && pnpm bench:ws-client && pnpm bench:cpu",
+        "bench:cpu": "tsx bench/cpu/cpu.bench.ts",
         "bench:http": "tsx bench/http/http.bench.ts",
         "bench:ws": "tsx bench/ws/ws.bench.ts",
+        "bench:ws-client": "tsx bench/ws/ws-client.bench.ts",
         "build": "esportsplus-tsc -p tsconfig.build.json",
         "build:native": "node src/native.ts",
         "build:native:asan": "node src/native.ts --asan",
