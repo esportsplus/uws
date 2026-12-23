@@ -14,29 +14,35 @@ const PATH = process.argv[2] ?? '';
 
 function main(): void {
     let report = JSON.parse(readFileSync(PATH, 'utf8')) as Record<string, Record<string, CaseResult>>,
-        agent = Object.keys(report)[0],
-        cases = report[agent] ?? {},
-        failures: string[] = [],
-        passed = 0;
+        agents = Object.keys(report).sort(),
+        failed = agents.length === 0;
 
-    for (let id of Object.keys(cases).sort()) {
-        let result = cases[id];
+    if (failed) {
+        console.log(`Autobahn: no results in ${PATH}`);
+    }
 
-        if (BAD.has(result.behavior) || BAD.has(result.behaviorClose)) {
-            failures.push(`${id}: behavior=${result.behavior} close=${result.behaviorClose}`);
+    for (let agent of agents) {
+        let cases = report[agent],
+            failures: string[] = [],
+            ids = Object.keys(cases).sort();
+
+        for (let id of ids) {
+            let { behavior, behaviorClose } = cases[id];
+
+            if (BAD.has(behavior) || BAD.has(behaviorClose)) {
+                failures.push(`${id}: behavior=${behavior} close=${behaviorClose}`);
+            }
         }
-        else {
-            passed++;
+
+        failed ||= failures.length > 0 || ids.length === 0;
+        console.log(`Autobahn (${agent}): ${ids.length - failures.length} passed, ${failures.length} failed of ${ids.length}`);
+
+        for (let failure of failures) {
+            console.log(`  FAIL ${failure}`);
         }
     }
 
-    console.log(`Autobahn (${agent}): ${passed} passed, ${failures.length} failed of ${passed + failures.length}`);
-
-    for (let failure of failures) {
-        console.log(`  FAIL ${failure}`);
-    }
-
-    process.exit(failures.length ? 1 : 0);
+    process.exit(failed ? 1 : 0);
 }
 
 

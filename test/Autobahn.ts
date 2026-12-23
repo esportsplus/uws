@@ -27,7 +27,7 @@ function listenWithSettings(settings: Settings): void {
     app.ws('/*', {
         compression: settings.compression,
         idleTimeout: 60,
-        maxBackpressure: 16 * 1024 * 1204,
+        maxBackpressure: 16 * 1024 * 1024,
         maxPayloadLength: 16 * 1024 * 1024,
         open: (ws) => {
             if (settings.pubsub) {
@@ -36,7 +36,7 @@ function listenWithSettings(settings: Settings): void {
         },
         message: (ws, message, isBinary) => {
             if (settings.pubsub) {
-                ws.publish('broadcast', message, isBinary);
+                app.publish('broadcast', message, isBinary);
             }
             else {
                 ws.send(message, isBinary, true);
