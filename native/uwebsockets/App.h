@@ -367,6 +367,8 @@ public:
                     /* We should not uncork in all cases? */
                     if (needsUncork) {
                         ((AsyncSocket<SSL> *)ws)->uncork();
+                        /* The next drain may find its socket corked by someone else, who then does the uncorking */
+                        needsUncork = false;
                     }
                 }
 
@@ -397,11 +399,6 @@ public:
 
         /* We also keep this list for easy closing */
         webSocketContexts.push_back((void *)webSocketContext);
-
-        /* Quick fix to disable any compression if set */
-#ifdef UWS_NO_ZLIB
-        behavior.compression = DISABLED;
-#endif
 
         /* If we are the first one to use compression, initialize it */
         if (behavior.compression) {
