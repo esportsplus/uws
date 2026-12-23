@@ -1,0 +1,20 @@
+{
+    "extends": ["./node_modules/@esportsplus/typescript/oxlintrc.json"],
+    "overrides": [
+        {
+            "files": ["src/types.ts"],
+            "rules": { "typescript/no-explicit-any": "off" }
+        },
+        {
+            "files": [
+                "test/client/index.test.ts",
+                "test/client/lifecycle.test.ts",
+                "test/http/index.test.ts",
+                "test/support/teardown-host.ts",
+                "test/websocket/index.test.ts",
+                "test/websocket/pubsub.test.ts"
+            ],
+            "rules": { "standards/no-fixed-sleep": "off" }
+        }
+    ]
+}

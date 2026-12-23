@@ -902,7 +902,7 @@ describe('publishing', () => {
                 expect(await receive(sibling, 20)).toEqual(Array(20).fill(payload));
                 expect(didDrop).toBe(true);
                 expect((await fetch(`${drainServer.url}/flood`)).status).toBe(200);
-                expect(await receive(sibling, 21)).toEqual(['lag', ...Array(20).fill(payload)]);
+                expect(await receive(sibling, 21)).toEqual(['lag', ...Array<string>(20).fill(payload)]);
             }
             finally {
                 clients.forEach((ws) => {

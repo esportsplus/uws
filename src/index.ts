@@ -19,7 +19,7 @@ function libc(): string {
 
 function native(): NativeModule {
     try {
-        return load(`../dist/uws_${process.platform}_${process.arch}${libc()}_${process.versions.modules}.node`);
+        return load(`../dist/uws_${process.platform}_${process.arch}${libc()}_${process.versions.modules}.node`) as NativeModule;
     }
     catch (e) {
         throw new Error(`${PACKAGE_NAME}: no prebuilt binary for ${process.platform} ${process.arch} ABI ${process.versions.modules}. Supported: Node 26+ on glibc/musl Linux, macOS and Windows x64.`, { cause: e });

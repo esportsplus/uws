@@ -338,8 +338,8 @@ interface WebSocketBehavior<UserData> {
 
 /** Shape of the compiled native addon. */
 interface NativeModule {
-    App(options?: AppOptions): TemplatedApp;
-    Client(options?: ClientOptions): TemplatedClient;
+    App: (options?: AppOptions) => TemplatedApp;
+    Client: (options?: ClientOptions) => TemplatedClient;
     DEDICATED_COMPRESSOR: CompressOptions;
     DEDICATED_COMPRESSOR_3KB: CompressOptions;
     DEDICATED_COMPRESSOR_4KB: CompressOptions;
@@ -358,16 +358,16 @@ interface NativeModule {
     DEDICATED_DECOMPRESSOR_16KB: CompressOptions;
     DEDICATED_DECOMPRESSOR_32KB: CompressOptions;
     DISABLED: CompressOptions;
-    getParts(body: RecognizedString, contentType: RecognizedString): MultipartField[] | undefined;
+    getParts: (body: RecognizedString, contentType: RecognizedString) => MultipartField[] | undefined;
     LIBUS_LISTEN_EXCLUSIVE_PORT: ListenOptions;
     SHARED_COMPRESSOR: CompressOptions;
     SHARED_DECOMPRESSOR: CompressOptions;
-    SSLApp(options: AppOptions): TemplatedApp;
-    SSLClient(options: ClientOptions): TemplatedClient;
+    SSLApp: (options: AppOptions) => TemplatedApp;
+    SSLClient: (options: ClientOptions) => TemplatedClient;
     /** Closes a listen socket. This is idempotent; closing an already closed token is a no-op. */
-    us_listen_socket_close(listenSocket: us_listen_socket): void;
+    us_listen_socket_close: (listenSocket: us_listen_socket) => void;
     /** Returns a socket's local port. Throws if a listen socket token has been closed, including by app.close(). */
-    us_socket_local_port(socket: us_socket | us_listen_socket): number;
+    us_socket_local_port: (socket: us_socket | us_listen_socket) => number;
 }
 
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -694,16 +694,14 @@ describe('responses', () => {
 
     it('invalidates a retained response when the client disconnects', async () => {
         await raw(server.port, 'GET /late-after-abort HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 50 });
-        await sleep(100);
 
-        expect(captured.lateAfterAbort).toContain('uWS.HttpResponse must not be accessed after');
+        await vi.waitFor(() => { expect(captured.lateAfterAbort).toContain('uWS.HttpResponse must not be accessed after'); });
     });
 
     it('invalidates a retained upgrade response when the client disconnects', async () => {
         await raw(server.port, 'GET /late-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n', { timeout: 50 });
-        await sleep(100);
 
-        expect(captured.lateUpgrade).toContain('uWS.HttpResponse must not be accessed after');
+        await vi.waitFor(() => { expect(captured.lateUpgrade).toContain('uWS.HttpResponse must not be accessed after'); });
     });
 
     it.skipIf(!process.env.UWS_SLOW_TESTS).concurrent('closes the connection after the idle timeout when a handler never responds', async () => {
@@ -945,9 +943,8 @@ describe('request bodies', () => {
 
     it('calls onAborted when the client disconnects', async () => {
         await raw(server.port, 'GET /abort HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 200 });
-        await sleep(100);
 
-        expect(captured.aborted).toBe(true);
+        await vi.waitFor(() => { expect(captured.aborted).toBe(true); });
     });
 
     it('closes a pipelined connection and aborts the first pending response', async () => {
@@ -968,9 +965,8 @@ describe('errors', () => {
 
     it('throws when a request is used after the handler returns', async () => {
         await request(`${server.url}/req-later`);
-        await sleep(50);
 
-        expect(captured.reqLater).toContain('uWS.HttpRequest must not be accessed after await or route handler return');
+        await vi.waitFor(() => { expect(captured.reqLater).toContain('uWS.HttpRequest must not be accessed after await or route handler return'); });
     });
 
     it('throws for unsupported body types', async () => {
@@ -1160,6 +1156,7 @@ describe('listen', () => {
 
         expect(sockets[0]).toBeTruthy();
         expect(sockets[1]).toBeTruthy();
+        expect(sockets.map((socket) => socket && us_socket_local_port(socket))).toEqual([port, port]);
 
         for (let i = 0, n = sockets.length; i < n; i++) {
             let socket = sockets[i];
@@ -1179,6 +1176,7 @@ describe('listen', () => {
         });
 
         expect(holder.socket).toBeTruthy();
+        expect(holder.socket && us_socket_local_port(holder.socket)).toBe(first.port);
 
         if (holder.socket) {
             us_listen_socket_close(holder.socket);
@@ -1250,15 +1248,17 @@ describe('listen', () => {
 
     it('closes open connections with app.close()', async () => {
         let aborted = false,
+            reached = false,
             app = App().get('/*', (res) => {
                 res.onAborted(() => {
                     aborted = true;
                 });
+                reached = true;
             }),
             pending = listen(app),
             outcome = request(`${pending.url}/`);
 
-        await sleep(100);
+        await vi.waitFor(() => { expect(reached).toBe(true); });
         app.close();
         await expect(outcome).rejects.toThrow();
 

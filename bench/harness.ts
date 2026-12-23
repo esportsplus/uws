@@ -2,6 +2,7 @@ import { fork } from 'node:child_process';
 import { availableParallelism } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 
 type Options = {
@@ -17,6 +18,14 @@ type Options = {
 type Started = {
     port: number;
     stop: () => void;
+};
+
+type WorkerData = {
+    connections: number;
+    duration: number;
+    pipelining: number;
+    port: number;
+    size: number;
 };
 
 
@@ -58,6 +67,43 @@ function options(argv: string[]): Options {
     }
 
     return parsed;
+}
+
+/** Runs a uws-only bench over the command line options and prints its results. */
+async function report(title: string, run: (server: string, config: Options) => Promise<Record<string, number | string>>): Promise<void> {
+    let config = options(process.argv.slice(2)),
+        results: Record<string, number | string>[] = [];
+
+    for (let i = 0, n = config.servers.length; i < n; i++) {
+        if (config.servers[i] === 'uws') {
+            results.push(await run(config.servers[i], config));
+        }
+    }
+
+    if (config.json) {
+        console.log(JSON.stringify({ config, results }));
+    }
+    else {
+        console.log(`${title}: ${config.workers} workers, pipelining ${config.pipelining}, ${config.duration}s\n`);
+        console.log(table(results));
+    }
+}
+
+function spawn(filename: string, data: WorkerData): Promise<number> {
+    return new Promise((resolve, reject) => {
+        let worker = new Worker(filename, { workerData: data });
+
+        worker.once('error', (error) => {
+            void worker.terminate();
+            reject(error);
+        });
+        worker.once('exit', () => {
+            void worker.terminate();
+        });
+        worker.once('message', (count: number) => {
+            resolve(count);
+        });
+    });
 }
 
 function start(server: string): Promise<Started> {
@@ -102,5 +148,5 @@ function table(rows: Record<string, number | string>[]): string {
 }
 
 
-export { options, start, table };
-export type { Options, Started };
+export { options, report, spawn, start, table };
+export type { Options, Started, WorkerData };

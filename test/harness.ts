@@ -99,7 +99,7 @@ const inboxes = new WeakMap<WebSocket, Inbox>();
 
 
 async function boundedMap<T, R>(items: readonly T[], run: (item: T, index: number) => Promise<R>): Promise<R[]> {
-    let results: R[] = new Array(items.length),
+    let results = new Array<R>(items.length),
         next = 0,
         lane = async (): Promise<void> => {
             while (next < items.length) {
@@ -354,7 +354,7 @@ function request(url: string, options: RequestInit = {}): Promise<Response> {
         let req = send(target, requestOptions, (res) => {
             let chunks: Buffer[] = [];
 
-            res.on('data', (chunk) => {
+            res.on('data', (chunk: Buffer) => {
                 chunks.push(chunk);
             });
             res.on('end', () => {

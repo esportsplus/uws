@@ -29,10 +29,11 @@ function accountForConnection(): void {
 }
 
 function establishNewConnection(): void {
-    let ws = new WebSocket('ws://localhost:' + port);
+    let opened = false,
+        ws = new WebSocket('ws://localhost:' + port);
 
     ws.on('open', () => {
-        (ws as any)._opened = true;
+        opened = true;
         accountForConnection();
 
         printStatistics();
@@ -44,7 +45,7 @@ function establishNewConnection(): void {
     });
 
     ws.on('close', () => {
-        if (!(ws as any)._opened) {
+        if (!opened) {
             accountForConnection();
         }
 
@@ -75,7 +76,7 @@ function performRandomClientAction(ws: WebSocket): void {
             try {
                 ws.send('a test message');
             }
-            catch (e) {}
+            catch {}
 
             break;
         }
@@ -146,7 +147,7 @@ App({
         try {
             performRandomServerAction(ws, false);
         }
-        catch (e) {
+        catch {
             return;
         }
 

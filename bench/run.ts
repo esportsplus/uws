@@ -41,7 +41,7 @@ function metric(samples: number[]): Metric {
 
 function once(script: string, passthrough: string[]): Record<string, number> {
     let output = execFileSync('node', ['--import', 'tsx', join(DIR, SCRIPTS[script]), '--json', '--servers=uws', ...passthrough], { encoding: 'utf8' }),
-        parsed = JSON.parse(output.trim().split('\n').pop() as string);
+        parsed = JSON.parse(output.trim().split('\n').pop() as string) as { results: Record<string, number>[] };
 
     return parsed.results[0];
 }

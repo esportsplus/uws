@@ -135,7 +135,7 @@ describe('https', () => {
             expect(await requestWithCertificate(`${server.url}/`)).toBe('');
             // Only a TLS rejection/reset counts; a deadline or local PEM parsing error must fail.
             await expect(requestWithCertificate(`${server.url}/`, UNTRUSTED_CLIENT)).rejects.toMatchObject({
-                code: expect.stringMatching(/^(ERR_SSL_|EPROTO$|ECONNRESET$)/)
+                code: expect.stringMatching(/^(ERR_SSL_|EPROTO$|ECONNRESET$)/) as unknown
             });
             // A fresh connection must still reach the handler after the rejected peer.
             expect(await requestWithCertificate(`${server.url}/`)).toBe('');
@@ -173,36 +173,31 @@ describe('https', () => {
     });
 
     describe('throwing option getters', () => {
-        it('throws when the SSLApp key_file_name getter throws', () => {
+        function expectBoom(build: () => ReturnType<typeof SSLApp>): void {
             let app: ReturnType<typeof SSLApp> | undefined;
 
             try {
                 expect(() => {
-                    app = SSLApp({
-                        ...OPTIONS,
-                        get key_file_name(): never { throw new Error('boom'); }
-                    });
+                    app = build();
                 }).toThrow('boom');
             }
             finally {
                 app?.close();
             }
+        }
+
+        it('throws when the SSLApp key_file_name getter throws', () => {
+            expectBoom(() => SSLApp({
+                ...OPTIONS,
+                get key_file_name(): never { throw new Error('boom'); }
+            }));
         });
 
         it('throws when the SSLApp reject_unauthorized getter throws', () => {
-            let app: ReturnType<typeof SSLApp> | undefined;
-
-            try {
-                expect(() => {
-                    app = SSLApp({
-                        ...OPTIONS,
-                        get reject_unauthorized(): never { throw new Error('boom'); }
-                    });
-                }).toThrow('boom');
-            }
-            finally {
-                app?.close();
-            }
+            expectBoom(() => SSLApp({
+                ...OPTIONS,
+                get reject_unauthorized(): never { throw new Error('boom'); }
+            }));
         });
     });
 

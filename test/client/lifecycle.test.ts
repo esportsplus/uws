@@ -189,11 +189,11 @@ describe('outbound connection lifecycle', () => {
      * those owners on the next loop tick, rather than retaining them until environment teardown. */
     it.skipIf(process.platform !== 'linux' || !!process.env.ASAN_OPTIONS)('stays bounded across thousands of closed clients', async () => {
         async function cycle(client: ReturnType<typeof Client>, url: string): Promise<void> {
-            let dialed = dial(client, url), ws = await dialed.opened;
+            let dialed = dial(client, url);
 
+            await dialed.opened;
             client.close();
             await dialed.closed;
-            void ws;
         }
 
         for (let i = 0; i < 100; i++) {

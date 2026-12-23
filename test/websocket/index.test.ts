@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { App, DEDICATED_COMPRESSOR, DEDICATED_DECOMPRESSOR, SHARED_COMPRESSOR, SSLApp } from '../../src/index';
 import { closed, connect, handshake, listen, loopback, message, raw, sleep, text } from '../harness';
 import type { TemplatedApp, WebSocket as UwsWebSocket } from '../../src/index';
@@ -649,8 +649,7 @@ describe('messages', () => {
         ws.ping('hi');
 
         expect(await pong).toBe('hi');
-        await sleep(50);
-        expect(events).toContain('ping:hi');
+        await vi.waitFor(() => { expect(events).toContain('ping:hi'); });
 
         let ping = new Promise<string>((resolve) => {
             ws.once('ping', (data) => resolve(data.toString()));
@@ -660,8 +659,7 @@ describe('messages', () => {
 
         expect(await ping).toBe('yo');
         expect(captured.pingStatus).toBe(1);
-        await sleep(50);
-        expect(events).toContain('pong:yo');
+        await vi.waitFor(() => { expect(events).toContain('pong:yo'); });
         ws.close();
     });
 
@@ -717,8 +715,9 @@ describe('upgrades', () => {
     it('exposes upgrade user data as a separate object via getUserData()', async () => {
         let ws = await connect(`${server.url}/upgrade?x=1`);
 
-        await sleep(50);
-        expect(captured.upgraded).toEqual({ id: 7, mergedOntoWs: false, same: false, sym: 'sym', tag: '/upgrade' });
+        await vi.waitFor(() => {
+            expect(captured.upgraded).toEqual({ id: 7, mergedOntoWs: false, same: false, sym: 'sym', tag: '/upgrade' });
+        });
         ws.close();
     });
 
@@ -1093,7 +1092,7 @@ describe('backpressure', () => {
         let ws = await connect(`${server.url}/backpressure`),
             drained = new Promise<void>((resolve) => {
                 ws.on('message', (data, isBinary) => {
-                    if (!isBinary && data.toString() === 'drained') {
+                    if (!isBinary && (data as Buffer).toString() === 'drained') {
                         resolve();
                     }
                 });

@@ -1,21 +1,13 @@
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { Client } from '../../src/index';
-import { options, start, table } from '../harness';
-import type { Options } from '../harness';
+import { report, spawn, start } from '../harness';
+import type { Options, WorkerData } from '../harness';
 
 
 type Result = {
     connections: number;
     'msg/s': number;
     server: string;
-    size: number;
-};
-
-type WorkerData = {
-    connections: number;
-    duration: number;
-    pipelining: number;
-    port: number;
     size: number;
 };
 
@@ -48,7 +40,7 @@ function client(data: WorkerData): void {
 async function run(server: string, config: Options): Promise<Result> {
     let started = await start(server),
         perWorker = Math.max(1, Math.floor(config.connections / config.workers)),
-        counts = await Promise.all(Array.from({ length: config.workers }, () => spawn({
+        counts = await Promise.all(Array.from({ length: config.workers }, () => spawn(import.meta.filename, {
             connections: perWorker,
             duration: config.duration,
             pipelining: config.pipelining,
@@ -67,41 +59,9 @@ async function run(server: string, config: Options): Promise<Result> {
     };
 }
 
-function spawn(data: WorkerData): Promise<number> {
-    return new Promise((resolve, reject) => {
-        let worker = new Worker(import.meta.filename, { workerData: data });
-
-        worker.once('error', (error) => {
-            void worker.terminate();
-            reject(error);
-        });
-        worker.once('exit', () => {
-            void worker.terminate();
-        });
-        worker.once('message', (count: number) => {
-            resolve(count);
-        });
-    });
-}
-
 
 if (isMainThread) {
-    let config = options(process.argv.slice(2)),
-        results: Result[] = [];
-
-    for (let i = 0, n = config.servers.length; i < n; i++) {
-        if (config.servers[i] === 'uws') {
-            results.push(await run(config.servers[i], config));
-        }
-    }
-
-    if (config.json) {
-        console.log(JSON.stringify({ config, results }));
-    }
-    else {
-        console.log(`WebSocket client echo: ${config.workers} workers, pipelining ${config.pipelining}, ${config.duration}s\n`);
-        console.log(table(results));
-    }
+    await report('WebSocket client echo', run);
 }
 else {
     client(workerData as WorkerData);
