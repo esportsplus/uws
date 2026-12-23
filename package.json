@@ -53,5 +53,5 @@
     },
     "type": "module",
     "types": "build/index.d.ts",
-    "version": "0.2.10"
+    "version": "0.2.11"
 }
