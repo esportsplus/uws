@@ -15,65 +15,90 @@ namespace uWS {
 
     constexpr uint64_t STATE_HAS_SIZE = 1ull << (sizeof(uint64_t) * 8 - 1);//0x80000000;
     constexpr uint64_t STATE_IS_CHUNKED = 1ull << (sizeof(uint64_t) * 8 - 2);//0x40000000;
-    constexpr uint64_t STATE_IS_EXTENSION = 1ull << (sizeof(uint64_t) * 8 - 3);
     constexpr uint64_t STATE_IS_TRAILER = 1ull << (sizeof(uint64_t) * 8 - 4);
     constexpr uint64_t STATE_SIZE_MASK = ~(0x0full << (sizeof(uint64_t) * 8 - 4));//0x3FFFFFFF;
     constexpr uint64_t STATE_IS_ERROR = ~0ull;//0xFFFFFFFF;
-    constexpr uint64_t STATE_SIZE_OVERFLOW = 0x0Full << (sizeof(uint64_t) * 8 - 8);//0x0F000000;
+    /* The size of a chunk is tracked including its trailing CRLF, which must not carry into the state bits */
+    constexpr uint64_t MAX_CHUNK_SIZE = STATE_SIZE_MASK - 2;
+
+    /* Cap on the chunk extensions of one request, all chunks taken together (RFC 9112 7.1.1) */
+    constexpr unsigned int MAX_CHUNK_EXTENSION_BYTES = 16 * 1024;
+
+    /* Tracks the chunk size line, which can be split at any byte. Must be reset for every request. */
+    struct ChunkLine {
+        enum Position : unsigned char {
+            START,
+            SIZE,
+            EXTENSION,
+            CR
+        } position = START;
+        unsigned int extensionBytes = 0;
+    };
 
     inline uint64_t chunkSize(uint64_t state) {
         return state & STATE_SIZE_MASK;
     }
 
-    /* Reads hex number until CR or out of data to consume. Updates state. Returns bytes consumed. */
-    inline void consumeHexNumber(std::string_view &data, uint64_t &state) {
-        /* Consume the hexadecimal number, unless we are already skipping an extension. */
-        if (!(state & STATE_IS_EXTENSION)) {
-            while (data.length()) {
-                unsigned char digit = (unsigned char) data.data()[0];
-                unsigned int number;
+    /* Returns 16 for anything but a hexadecimal digit */
+    inline unsigned int hexDigit(unsigned char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        } else if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        } else if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        return 16;
+    }
 
-                if (digit >= '0' && digit <= '9') {
-                    number = digit - '0';
-                } else if (digit >= 'A' && digit <= 'F') {
-                    number = digit - 'A' + 10;
-                } else if (digit >= 'a' && digit <= 'f') {
-                    number = digit - 'a' + 10;
-                } else if (digit == ';') {
-                    state |= STATE_IS_EXTENSION;
-                    data.remove_prefix(1);
-                    break;
-                } else if (digit == '\r' || digit == '\n') {
-                    break;
-                } else {
+    /* Consumes 1*HEXDIG [ chunk-ext ] CRLF, or as much of it as there is data. Updates state, which has
+     * its size once the line is complete. */
+    inline void consumeChunkLine(std::string_view &data, uint64_t &state, ChunkLine &line) {
+        while (data.length()) {
+            unsigned char c = (unsigned char) data[0];
+            data.remove_prefix(1);
+
+            if (line.position == ChunkLine::CR) {
+                if (c != '\n') {
                     state = STATE_IS_ERROR;
                     return;
                 }
-
-                if (chunkSize(state) & STATE_SIZE_OVERFLOW) {
-                    state = STATE_IS_ERROR;
-                    return;
-                }
-
-                // extract state bits
-                uint64_t bits = /*state &*/ STATE_IS_CHUNKED;
-
-                state = (state & STATE_SIZE_MASK) * 16ull + number;
-
-                state |= bits;
-                data.remove_prefix(1);
+                line.position = ChunkLine::START;
+                state += 2; // include the two last /r/n
+                state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+                return;
             }
-        }
-        /* Consume everything not /n */
-        while (data.length() && data.data()[0] != '\n') {
-            data.remove_prefix(1);
-        }
-        /* Now we stand on \n so consume it and enable size */
-        if (data.length()) {
-            state += 2; // include the two last /r/n
-            state &= ~STATE_IS_EXTENSION;
-            state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-            data.remove_prefix(1);
+
+            if (line.position != ChunkLine::EXTENSION) {
+                unsigned int number = hexDigit(c);
+                if (number < 16) {
+                    if (chunkSize(state) > (MAX_CHUNK_SIZE - number) / 16) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state = STATE_IS_CHUNKED | (chunkSize(state) * 16 + number);
+                    line.position = ChunkLine::SIZE;
+                    continue;
+                }
+
+                /* The size needs at least one digit, and only an extension or the line ending can follow it */
+                if (line.position == ChunkLine::START || (c != ';' && c != '\r')) {
+                    state = STATE_IS_ERROR;
+                    return;
+                }
+            }
+
+            if (c == '\r') {
+                line.position = ChunkLine::CR;
+                continue;
+            }
+
+            /* Extensions are ignored, but control characters are never valid in them, not even when quoted */
+            line.position = ChunkLine::EXTENSION;
+            if ((c < 32 && c != '\t') || c == 127 || ++line.extensionBytes > MAX_CHUNK_EXTENSION_BYTES) {
+                state = STATE_IS_ERROR;
+                return;
+            }
         }
     }
 
@@ -99,8 +124,9 @@ namespace uWS {
         return state == STATE_IS_ERROR;
     }
 
-    /* Returns next chunk (empty or not), or if all data was consumed, nullopt is returned. */
-    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state) {
+    /* Returns next chunk (never empty), or nullopt if all data was consumed, on error, or when the last
+     * chunk was reached. In the latter case state is STATE_IS_TRAILER and data stands on the trailer section. */
+    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, ChunkLine &line) {
         while (data.length()) {
 
             // HttpParser consumes trailer headers, since they can span input segments.
@@ -109,15 +135,13 @@ namespace uWS {
             }
 
             if (!hasChunkSize(state)) {
-                consumeHexNumber(data, state);
+                consumeChunkLine(data, state, line);
                 if (isParsingInvalidChunkedEncoding(state)) {
                     return std::nullopt;
                 }
                 if (hasChunkSize(state) && chunkSize(state) == 2) {
-
                     state = STATE_IS_TRAILER;
-
-                    return std::string_view(nullptr, 0);
+                    return std::nullopt;
                 }
                 continue;
             }
@@ -183,9 +207,10 @@ namespace uWS {
         std::string_view *data;
         std::optional<std::string_view> chunk;
         uint64_t *state;
+        ChunkLine *line;
 
-        ChunkIterator(std::string_view *data, uint64_t *state) : data(data), state(state) {
-            chunk = uWS::getNextChunk(*data, *state);
+        ChunkIterator(std::string_view *data, uint64_t *state, ChunkLine *line) : data(data), state(state), line(line) {
+            chunk = uWS::getNextChunk(*data, *state, *line);
         }
 
         ChunkIterator() {
@@ -212,7 +237,7 @@ namespace uWS {
         }
 
         ChunkIterator &operator++() {
-            chunk = uWS::getNextChunk(*data, *state);
+            chunk = uWS::getNextChunk(*data, *state, *line);
             return *this;
         }
 

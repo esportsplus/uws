@@ -174,45 +174,65 @@ private:
     std::string fallback;
     /* The lower 60 bits hold the size; the four highest bits are reserved for chunked encoding parsing state. */
     uint64_t remainingStreamingBytes = 0;
-    unsigned char trailerTail = 0;
+    ChunkLine chunkLine;
 
-    void consumeChunkedTrailer(std::string_view &data) {
-        while (data.length() && remainingStreamingBytes == STATE_IS_TRAILER) {
+    /* Cap on the trailer section, excluding the empty line that ends it */
+    static constexpr unsigned int MAX_TRAILER_BYTES = 16 * 1024;
+
+    /* Tracks the trailer section, which can be split at any byte. Must be reset for every request. */
+    struct Trailer {
+        enum Position : unsigned char {
+            LINE_START,
+            LINE,
+            LINE_CR,
+            FINAL_CR
+        } position = LINE_START;
+        unsigned int bytes = 0;
+    } trailer;
+
+    /* Consumes and discards *( field-line CRLF ) CRLF. Returns true once complete, which clears
+     * remainingStreamingBytes. Otherwise we need more data, or remainingStreamingBytes is STATE_IS_ERROR. */
+    bool consumeChunkedTrailer(std::string_view &data) {
+        while (data.length()) {
             unsigned char c = (unsigned char) data[0];
             data.remove_prefix(1);
 
-            /* The first CRLF after the zero chunk ends a body without trailers. */
-            if (trailerTail == 0) {
-                if (c == '\r') {
-                    trailerTail = 4;
-                } else {
-                    trailerTail = 5;
-                }
-                continue;
+            if (trailer.position == Trailer::FINAL_CR) {
+                remainingStreamingBytes = c == '\n' ? 0 : STATE_IS_ERROR;
+                return c == '\n';
             }
-            if (trailerTail == 4) {
-                if (c == '\n') {
-                    remainingStreamingBytes = 0;
-                    trailerTail = 0;
-                    return;
-                }
-                trailerTail = c == '\r' ? 1 : 5;
+
+            /* The empty line ends the section */
+            if (trailer.position == Trailer::LINE_START && c == '\r') {
+                trailer.position = Trailer::FINAL_CR;
                 continue;
             }
 
-            if (c == '\r') {
-                trailerTail = trailerTail == 2 ? 3 : 1;
-            } else if (c == '\n') {
-                if (trailerTail == 3) {
-                    remainingStreamingBytes = 0;
-                    trailerTail = 0;
-                    return;
-                }
-                trailerTail = trailerTail == 1 ? 2 : 5;
-            } else {
-                trailerTail = 5;
+            /* CR and LF are only valid as a pair */
+            if (((trailer.position == Trailer::LINE_CR) != (c == '\n')) || c == '\0' || ++trailer.bytes > MAX_TRAILER_BYTES) {
+                remainingStreamingBytes = STATE_IS_ERROR;
+                return false;
+            }
+            trailer.position = c == '\r' ? Trailer::LINE_CR : c == '\n' ? Trailer::LINE_START : Trailer::LINE;
+        }
+        return false;
+    }
+
+    /* Emits the chunks in data, and the final empty chunk once the whole body including its trailer section
+     * is known to be valid. Advances data. Returns FULLPTR on parser error, or else what dataHandler returned.
+     * If that is not user then we may be destructed already. */
+    void *consumeChunkedBody(std::string_view &data, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
+        for (auto chunk : uWS::ChunkIterator(&data, &remainingStreamingBytes, &chunkLine)) {
+            /* The remaining length is practically infinity */
+            void *returnedUser = dataHandler(user, chunk, UINT64_MAX);
+            if (returnedUser != user) {
+                return returnedUser;
             }
         }
+        if (remainingStreamingBytes == STATE_IS_TRAILER && consumeChunkedTrailer(data)) {
+            return dataHandler(user, {}, 0);
+        }
+        return isParsingInvalidChunkedEncoding(remainingStreamingBytes) ? FULLPTR : user;
     }
 
     /* Returns UINT64_MAX on error. Maximum 999999999999999999 (18 digits) is allowed. */
@@ -235,6 +255,10 @@ private:
     
     static inline uint64_t hasLess(uint64_t x, uint64_t n) {
         return (((x)-~0ULL/255*(n))&~(x)&~0ULL/255*128);
+    }
+
+    static inline uint64_t hasMore(uint64_t x, uint64_t n) {
+        return ((((x)+~0ULL/255*(127-(n)))|(x))&~0ULL/255*128);
     }
 
     /* RFC 9110 5.6.2. Tokens */
@@ -289,52 +313,131 @@ private:
         return (void *)p;
     }
 
-    /* Puts method as key, target as value and returns non-null (or nullptr on error). */
-    static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header) {
-        /* Scan until single SP, assume next is / (origin request) */
-        char *start = data;
-        /* This catches the post padded CR and fails */
-        while (data[0] > 32) data++;
-        if (&data[1] == end) [[unlikely]] {
-            return nullptr;
+    static inline bool isTokenByte(unsigned char c) {
+        return isFieldNameByteFastLowercased(c);
+    }
+
+    static std::string_view trimWhitespace(std::string_view str) {
+        while (str.length() && (str.front() == ' ' || str.front() == '\t')) {
+            str.remove_prefix(1);
         }
-        if (data[0] == 32 && data[1] == '/') [[likely]] {
-            header.key = {start, (size_t) (data - start)};
-            data++;
-            /* Scan for less than 33 (catches post padded CR and fails) */
-            start = data;
-            for (; true; data += 8) {
-                uint64_t word;
-                memcpy(&word, data, sizeof(uint64_t));
-                if (hasLess(word, 33)) {
-                    while (*(unsigned char *)data > 32) data++;
-                    /* Now we stand on space */
-                    header.value = {start, (size_t) (data - start)};
-                    /* Check that the following is http 1.1 */
-                    if (data + 11 >= end) {
-                        /* Whatever we have must be part of the version string */
-                        if (memcmp(" HTTP/1.1\r\n", data, std::min<unsigned int>(11, (unsigned int) (end - data))) == 0) {
-                            return nullptr;
-                        }
-                        return (char *) 0x1;
-                    }
-                    if (memcmp(" HTTP/1.1\r\n", data, 11) == 0) {
-                        return data + 11;
-                    }
-                    /* If we stand at the post padded CR, we have fragmented input so try again later */
-                    if (data[0] == '\r') {
-                        return nullptr;
-                    }
-                    /* This is an error */
-                    return (char *) 0x1;
+        while (str.length() && (str.back() == ' ' || str.back() == '\t')) {
+            str.remove_suffix(1);
+        }
+        return str;
+    }
+
+    static bool isChunkedCoding(std::string_view coding) {
+        static constexpr std::string_view chunked = "chunked";
+        return coding.length() == chunked.length() && std::equal(chunked.begin(), chunked.end(), coding.begin(), [](char a, char b) {
+            return a == (b >= 'A' && b <= 'Z' ? b | 32 : b);
+        });
+    }
+
+    /* RFC 9112 6.1 and 6.3. The final transfer coding must be chunked, applied once and without parameters. */
+    static bool isValidTransferEncoding(std::string_view value) {
+        bool chunked = false;
+
+        while (true) {
+            /* Find the end of this list element. Quoted parameter values can hold commas. */
+            size_t length = 0;
+            bool quoted = false;
+            for (; length < value.length() && (quoted || value[length] != ','); length++) {
+                if (value[length] == '"') {
+                    quoted = !quoted;
+                } else if (quoted && value[length] == '\\' && length + 1 < value.length()) {
+                    length++;
                 }
             }
+            if (quoted) {
+                return false;
+            }
+
+            /* Empty list elements are ignored (RFC 9110 5.6.1.2) */
+            std::string_view element = trimWhitespace(value.substr(0, length));
+            if (element.length()) {
+                /* Nothing can follow chunked */
+                if (chunked) {
+                    return false;
+                }
+                std::string_view coding = trimWhitespace(element.substr(0, element.find(';')));
+                chunked = isChunkedCoding(coding);
+                if (chunked && coding.length() != element.length()) {
+                    return false;
+                }
+            }
+
+            if (length == value.length()) {
+                return chunked;
+            }
+            value.remove_prefix(length + 1);
         }
-        /* If we stand at the post padded CR, we have fragmented input so try again later */
-        if (data[0] == '\r') {
+    }
+
+    /* RFC 9112 3.2. An invalid value must be rejected. The comma is valid in RFC 3986 but commonly
+     * separates joined duplicates, so we deliberately reject it as well. */
+    static bool isValidHost(std::string_view value) {
+        for (unsigned char c : value) {
+            if (c < 33 || c > 126 || c == ',' || c == '@' || c == '/' || c == '?' || c == '#' || c == '\\') {
+                return false;
+            }
+        }
+        return value.length();
+    }
+
+    /* Puts method as key, target as value and returns what follows the request line. Returns nullptr on
+     * error, which sets err, or if more data is needed. Data is fenced by CR at end, which stops all scans. */
+    static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header, unsigned int &err) {
+        char *start = data;
+        while (isTokenByte(*(unsigned char *)data)) data++;
+        if (data == end) [[unlikely]] {
             return nullptr;
         }
-        return (char *) 0x1;
+        if (data == start || data[0] != ' ') [[unlikely]] {
+            err = HTTP_ERROR_400_BAD_REQUEST;
+            return nullptr;
+        }
+        header.key = {start, (size_t) (data - start)};
+        data++;
+
+        /* We only support origin-form */
+        if (data == end) [[unlikely]] {
+            return nullptr;
+        }
+        if (data[0] != '/') [[unlikely]] {
+            err = HTTP_ERROR_400_BAD_REQUEST;
+            return nullptr;
+        }
+
+        /* Scan for less than 33 or more than 126 */
+        start = data;
+        for (; true; data += 8) {
+            uint64_t word;
+            memcpy(&word, data, sizeof(uint64_t));
+            if (hasLess(word, 33) | hasMore(word, 126)) {
+                break;
+            }
+        }
+        while (*(unsigned char *)data > 32 && *(unsigned char *)data < 127) data++;
+        header.value = {start, (size_t) (data - start)};
+
+        if (end - data >= 11 && memcmp(" HTTP/1.1\r\n", data, 11) == 0) [[likely]] {
+            return data + 11;
+        }
+
+        /* Tell apart fragmented, malformed and well formed lines of another version */
+        for (char expected : std::string_view(" HTTP/0.0\r\n")) {
+            if (data == end) {
+                return nullptr;
+            }
+            if (expected == '0' ? (data[0] < '0' || data[0] > '9') : data[0] != expected) {
+                err = HTTP_ERROR_400_BAD_REQUEST;
+                return nullptr;
+            }
+            data++;
+        }
+        err = HTTP_ERROR_505_HTTP_VERSION_NOT_SUPPORTED;
+        return nullptr;
     }
 
     /* RFC 9110: 5.5 Field Values (TLDR; anything above 31 is allowed; htab (9) is also allowed)
@@ -383,10 +486,8 @@ private:
          * which is then removed, and our counters to flip due to overflow and we end up with a crash */
 
         /* The request line is different from the field names / field values */
-        if ((char *) 2 > (postPaddedBuffer = consumeRequestLine(postPaddedBuffer, end, headers[0]))) {
-            /* Error - invalid request line */
-            /* Assuming it is 505 HTTP Version Not Supported */
-            err = postPaddedBuffer ? HTTP_ERROR_505_HTTP_VERSION_NOT_SUPPORTED : 0;
+        if (!(postPaddedBuffer = consumeRequestLine(postPaddedBuffer, end, headers[0], err))) {
+            /* Error or fragmented */
             return 0;
         }
         headers++;
@@ -398,7 +499,8 @@ private:
             headers->key = std::string_view(preliminaryKey, (size_t) (postPaddedBuffer - preliminaryKey));
 
             /* We should not accept whitespace between key and colon, so colon must foloow immediately */
-            if (postPaddedBuffer[0] != ':') {
+            /* An empty name is invalid and would act as our end-of-headers sentinel, hiding what follows */
+            if (postPaddedBuffer[0] != ':' || postPaddedBuffer == preliminaryKey) {
                 /* If we stand at the end, we are fragmented */
                 if (postPaddedBuffer == end) {
                     return 0;
@@ -460,7 +562,10 @@ private:
                     }
                 }
             } else {
-                /* We are either out of search space or this is a malformed request */
+                /* CR without LF is a malformed request, unless we are simply out of search space */
+                if (postPaddedBuffer + 1 < end) {
+                    err = HTTP_ERROR_400_BAD_REQUEST;
+                }
                 return 0;
             }
         }
@@ -507,23 +612,42 @@ private:
                 req->bf.add(h->key);
             }
             
-            /* Break if no host header (but we can have empty string which is different from nullptr) */
-            if (!req->getHeader("host").data()) {
+            /* Break if no (valid) host header */
+            if (!isValidHost(req->getHeader("host"))) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
-            /* RFC 9112 6.3
+            /* All framing is validated before the request handler is called.
+            * The presence of a header is told by its data pointer; an empty value is different from nullptr.
+            *
+            * RFC 9112 6.3
             * If a message is received with both a Transfer-Encoding and a Content-Length header field,
             * the Transfer-Encoding overrides the Content-Length. Such a message might indicate an attempt
             * to perform request smuggling (Section 11.2) or response splitting (Section 11.1) and
             * ought to be handled as an error. */
             std::string_view transferEncodingString = req->getHeader("transfer-encoding");
             std::string_view contentLengthString = req->getHeader("content-length");
-            if (transferEncodingString.length() && contentLengthString.length()) {
+            if (transferEncodingString.data() && contentLengthString.data()) {
                 /* Returning fullptr is the same as calling the errorHandler */
                 /* We could be smart and set an error in the context along with this, to indicate what 
                  * http error response we might want to return */
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+            }
+
+            /* RFC 9112 6.3
+             * If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the
+             * final encoding, the message body length cannot be determined reliably; the server MUST respond with the
+             * 400 (Bad Request) status code and then close the connection. */
+            if (transferEncodingString.data() && !isValidTransferEncoding(transferEncodingString)) {
+                return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+            }
+
+            uint64_t contentLength = 0;
+            if (contentLengthString.data()) {
+                contentLength = contentLengthString.length() ? toUnsignedInteger(contentLengthString) : UINT64_MAX;
+                if (contentLength == UINT64_MAX) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
             }
 
             /* Parse query */
@@ -540,55 +664,33 @@ private:
             }
 
             /* The rules at play here according to RFC 9112 for requests are essentially:
-             * If both content-length and transfer-encoding then invalid message; must break.
-             * If has transfer-encoding then must be chunked regardless of value.
+             * If both content-length and transfer-encoding then invalid message; rejected above.
+             * If has transfer-encoding then it ends with chunked; anything else was rejected above.
              * If content-length then fixed length even if 0.
              * If none of the above then fixed length is 0. */
-
-            /* RFC 9112 6.3
-             * If a message is received with both a Transfer-Encoding and a Content-Length header field,
-             * the Transfer-Encoding overrides the Content-Length. */
-            if (transferEncodingString.length()) {
-
-                /* If a proxy sent us the transfer-encoding header that 100% means it must be chunked or else the proxy is
-                 * not RFC 9112 compliant. Therefore it is always better to assume this is the case, since that entirely eliminates 
-                 * all forms of transfer-encoding obfuscation tricks. We just rely on the header. */
-
-                /* RFC 9112 6.3
-                 * If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the
-                 * final encoding, the message body length cannot be determined reliably; the server MUST respond with the
-                 * 400 (Bad Request) status code and then close the connection. */
-
-                /* In this case we fail later by having the wrong interpretation (assuming chunked).
-                 * This could be made stricter but makes no difference either way, unless forwarding the identical message as a proxy. */
+            if (transferEncodingString.data()) {
 
                 remainingStreamingBytes = STATE_IS_CHUNKED;
-                trailerTail = 0;
+                chunkLine = {};
+                trailer = {};
                 /* If consume minimally, we do not want to consume anything but we want to mark this as being chunked */
                 if (!CONSUME_MINIMALLY) {
-                    /* Go ahead and parse it (todo: better heuristics for emitting FIN to the app level) */
+                    /* Go ahead and parse it */
                     std::string_view dataToConsume(data, length);
-                    for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes)) {
-                        void *returnedUser = dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
-                        if (returnedUser != user) {
-                            return {consumedTotal, returnedUser};
-                        }
-                    }
-                    consumeChunkedTrailer(dataToConsume);
-                    if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+                    void *returnedUser = consumeChunkedBody(dataToConsume, user, dataHandler);
+                    if (returnedUser == FULLPTR) {
                         return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
+                    if (returnedUser != user) {
+                        return {consumedTotal, returnedUser};
                     }
                     unsigned int consumed = (length - (unsigned int) dataToConsume.length());
                     data = (char *) dataToConsume.data();
                     length = (unsigned int) dataToConsume.length();
                     consumedTotal += consumed;
                 }
-            } else if (contentLengthString.length()) {
-                remainingStreamingBytes = toUnsignedInteger(contentLengthString);
-                if (remainingStreamingBytes == UINT64_MAX) {
-                    /* Parser error */
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
+            } else if (contentLengthString.data()) {
+                remainingStreamingBytes = contentLength;
 
                 if (!CONSUME_MINIMALLY) {
                     unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);
@@ -636,16 +738,12 @@ private:
         /* It's either chunked or with a content-length */
         if (isParsingChunkedEncoding(remainingStreamingBytes)) {
             std::string_view dataToConsume(data, length);
-            for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes)) {
-                /* If we got the zero size chunk, maxRemainingBodyLength is 0, else it is practically infinity */
-                void *returnedUser = dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
-                if (returnedUser != user) {
-                    return std::pair<unsigned int, void *>{0, returnedUser};
-                }
-            }
-            consumeChunkedTrailer(dataToConsume);
-            if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+            void *returnedUser = consumeChunkedBody(dataToConsume, user, dataHandler);
+            if (returnedUser == FULLPTR) {
                 return std::pair<unsigned int, void *>{HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+            }
+            if (returnedUser != user) {
+                return std::pair<unsigned int, void *>{0, returnedUser};
             }
             data = (char *) dataToConsume.data();
             length = (unsigned int) dataToConsume.length();

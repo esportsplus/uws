@@ -107,6 +107,19 @@ See `src/types.ts` for the current API surface.
 
 `App()` and `SSLApp()` accept `maxHeaderSize`, the maximum size in bytes of one request's request line plus header block. It defaults to 16384 (Node's `--max-http-header-size` default) and is fixed at construction; requests over the limit are rejected with `431 Request Header Fields Too Large` and the connection is closed. A separate, fixed cap of 98 headers also returns `431` regardless of this value. `maxHeaderSize` is per app and is ignored when passed to `addServerName`, because SNI domains share the app's HTTP context. It supersedes the old `UWS_HTTP_MAX_HEADERS_SIZE` environment variable, which has been removed.
 
+## Strict request parsing
+
+Anything ambiguous about where a request ends, or malformed in a way that proxies and servers are known to disagree about, is answered with `400 Bad Request` and the connection is closed. Requests pipelined behind it are not dispatched. The request line and headers are validated before a route handler runs; a chunked body arrives later, so a handler can already be running when its body is rejected. It then sees `onAborted`, never a last chunk.
+
+- **Request line:** `METHOD /target HTTP/1.1` with single spaces and a CRLF. The method must be a token, and the target must start with `/` and hold only printable ASCII (`!` to `~`). A well-formed line with another version, such as `HTTP/1.0`, gets `505 HTTP Version Not Supported`.
+- **Header names** cannot be empty.
+- **Header values** cannot contain control characters other than tab. That includes a CR without an LF after it.
+- **`Host`** is required exactly once. It cannot be empty or contain whitespace, control or non-ASCII characters, or any of `, @ / ? # \`. Rejecting the comma is deliberately stricter than RFC 3986.
+- **`Transfer-Encoding`** must end with `chunked`, listed once and without parameters. `gzip, chunked` is accepted; the body is unchunked but not decompressed.
+- **`Content-Length`** must be 1 to 18 digits. It cannot be repeated or combined with `Transfer-Encoding`, even if either is empty.
+- **Chunked bodies:** a chunk size needs at least one hex digit, and size lines must end in CRLF. Chunk extensions are ignored, but cannot contain control characters other than tab, and are limited to 16 KB per request.
+- **Trailers** are discarded. They cannot contain NUL or a CR or LF outside a CRLF pair, and are limited to 16 KB. The last chunk is reported to `onData` once the trailers have been received.
+
 ## Outbound WebSocket client
 
 This fork adds an outbound client role alongside the server. `Client` dials `ws://`, `SSLClient` dials `wss://`, and both hand back the same `WebSocket` handler contract as an inbound socket (`open`, `message`, `drain`, `close`, `ping`, `pong`, `dropped`, `subscription`, plus `send`/`end`/`close`/`subscribe`/`publish`). A connection that never reaches `open` is reported once through `failed` with a `ConnectError`.
@@ -168,4 +181,4 @@ Linux is the primary, gated platform. `SO_REUSEPORT` lets several worker threads
 
 Windows has no `SO_REUSEPORT` equivalent, so multiple workers on one port do not distribute accepts. Scale on Windows by running one port per worker behind a proxy.
 
-This is an origin server: it answers `HTTP/1.0` requests and absolute-form request targets (`GET http://host/path`) with `505 HTTP Version Not Supported`.
+This is an origin server: it answers `HTTP/1.0` requests with `505 HTTP Version Not Supported`, and absolute-form request targets (`GET http://host/path`) and `OPTIONS *` with `400 Bad Request`.

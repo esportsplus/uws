@@ -1,8 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { App, getParts, SSLApp } from '../../src/index';
-import { listen, raw, request, text } from '../harness';
+import { boundedMap, listen, raw, request, text } from '../harness';
 import type { HttpResponse, TemplatedApp } from '../../src/index';
 import type { Server } from '../harness';
+
+
+type Probe = {
+    body?: string;
+    headers?: string[];
+    line?: (path: string) => string;
+    split?: { at: number; from: 'body' | 'start' };
+};
 
 
 const PROXY_V2 = Buffer.concat([
@@ -12,11 +20,16 @@ const PROXY_V2 = Buffer.concat([
     Buffer.from([0x30, 0x39, 0x00, 0x50])
 ]);
 
+const REJECTED = { ended: true, status: ['HTTP/1.1 400 Bad Request'] };
+
 const TLS_OPTIONS = { cert_file_name: '.tmp/cert.pem', key_file_name: '.tmp/key.pem', passphrase: '1234' };
 
 
+let completed = new Set<string>();
+let dispatched = new Set<string>();
 let server: Server;
 let helloRequests = 0;
+let probes = 0;
 let secondDispatched = false;
 
 
@@ -82,6 +95,19 @@ function build(): TemplatedApp {
         })
         .post('/reject-expect', (res) => {
             res.writeStatus('413 Payload Too Large').end();
+        })
+        .any('/probe/:id', (res, req) => {
+            let id = req.getParameter(0) ?? '',
+                encoding = req.getHeader('transfer-encoding');
+
+            dispatched.add(id);
+            res.onAborted(() => {});
+            res.collectBody(1 << 20, (body) => {
+                completed.add(id);
+                res.cork(() => {
+                    res.end(`[${encoding}] got ${body === null ? 'null' : text(body)}`);
+                });
+            });
         });
 }
 
@@ -98,8 +124,52 @@ function get(path: string, headers: string[] = ['Host: x']): string {
     return `GET ${path} HTTP/1.1\r\n${headers.join('\r\n')}\r\n\r\n`;
 }
 
+/** Sends one request with another pipelined behind it, optionally in two segments, and reports how far each got. */
+async function probe({ body = '', headers = [], line = (path) => `POST ${path} HTTP/1.1`, split }: Probe) {
+    let id = `${++probes}`,
+        head = `${line(`/probe/${id}`)}\r\n${['Host: x', ...headers].join('\r\n')}\r\n\r\n`,
+        data = Buffer.from(head + body + get(`/probe/${id}-second`), 'latin1'),
+        at = split === undefined ? 0 : split.from === 'body' ? head.length + split.at : split.at,
+        result = await raw(server.port, at ? [data.subarray(0, at), data.subarray(at)] : data, { delay: 25 });
+
+    return {
+        completed: completed.has(id),
+        dispatched: dispatched.has(id),
+        ended: result.ended,
+        second: dispatched.has(`${id}-second`),
+        status: status(result.data),
+        text: result.data.toString('latin1')
+    };
+}
+
 function status(data: Buffer): string[] {
     return data.toString('latin1').match(/HTTP\/1\.1 \d{3}[^\r]*/g) ?? [];
+}
+
+
+/** Expects a request that is rejected before its handler runs. */
+async function expectRefused(input: Probe): Promise<void> {
+    expect(await probe(input), JSON.stringify(input)).toMatchObject({ ...REJECTED, dispatched: false, second: false });
+}
+
+/** Expects a request whose chunked body is rejected, after its handler ran but before the body is reported complete. */
+async function expectBodyRefused(body: string, split?: number): Promise<void> {
+    let input: Probe = { body, headers: ['Transfer-Encoding: chunked'], split: split === undefined ? undefined : { at: split, from: 'body' } };
+
+    expect(await probe(input), JSON.stringify(input).slice(0, 200)).toMatchObject({ ...REJECTED, completed: false, second: false });
+}
+
+/** Expects both the request and the one pipelined behind it to be answered. */
+async function expectAccepted(input: Probe, received = ''): Promise<void> {
+    let result = await probe(input),
+        label = JSON.stringify(input).slice(0, 200);
+
+    expect(result, label).toMatchObject({ completed: true, ended: false, second: true, status: ['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK'] });
+    expect(result.text, label).toContain(`] got ${received}`);
+}
+
+function offsets(length: number): number[] {
+    return Array.from({ length: length - 1 }, (_, i) => i + 1);
 }
 
 
@@ -130,10 +200,10 @@ describe('request line', () => {
         expect(result.ended).toBe(true);
     });
 
-    it('rejects absolute-form targets with 505 (upstream quirk)', async () => {
+    it('rejects absolute-form targets with 400', async () => {
         let result = await raw(server.port, 'GET http://x/hello HTTP/1.1\r\nHost: x\r\n\r\n');
 
-        expect(status(result.data)).toEqual(['HTTP/1.1 505 HTTP Version Not Supported']);
+        expect(status(result.data)).toEqual(['HTTP/1.1 400 Bad Request']);
         expect(result.ended).toBe(true);
     });
 
@@ -151,23 +221,79 @@ describe('request line', () => {
         expect(result.data.toString()).not.toContain('<html><body>');
     });
 
-    it('rejects a space in the request target with 505', async () => {
+    it('rejects a space in the request target with 400', async () => {
         let space = await raw(server.port, 'GET /a b HTTP/1.1\r\nHost: x\r\n\r\n');
 
-        expect(status(space.data)).toEqual(['HTTP/1.1 505 HTTP Version Not Supported']);
+        expect(status(space.data)).toEqual(['HTTP/1.1 400 Bad Request']);
     });
 
-    it('rejects LF-only request lines with 505', async () => {
+    it('rejects LF-only request lines with 400', async () => {
         let lf = await raw(server.port, 'GET / HTTP/1.1\nHost: x\n\n');
 
-        expect(status(lf.data)).toEqual(['HTTP/1.1 505 HTTP Version Not Supported']);
+        expect(status(lf.data)).toEqual(['HTTP/1.1 400 Bad Request']);
     });
 
-    it('rejects a NUL in the request target with 505', async () => {
+    it('rejects a NUL in the request target with 400', async () => {
         let nul = await raw(server.port, Buffer.from('GET /a\0b HTTP/1.1\r\nHost: x\r\n\r\n'));
 
-        expect(status(nul.data)).toEqual(['HTTP/1.1 505 HTTP Version Not Supported']);
+        expect(status(nul.data)).toEqual(['HTTP/1.1 400 Bad Request']);
     });
+
+    it('rejects bytes outside printable ASCII at any position in the request target', async () => {
+        await boundedMap(['\x7f', '\x80', '\xe9', '\xff', '\t', '\x01'].flatMap((byte) => offsets(18).map((at) => [byte, at] as const)), ([byte, at]) => {
+            return expectRefused({ line: (path) => `GET ${path}?${'a'.repeat(at)}${byte}aaaaaaaaaaaa HTTP/1.1` });
+        });
+    }, 20000);
+
+    it('accepts all printable ASCII in the request target', async () => {
+        let printable = Array.from({ length: 126 - 33 + 1 }, (_, i) => String.fromCharCode(33 + i)).join('');
+
+        await expectAccepted({ line: (path) => `GET ${path}?${printable} HTTP/1.1` });
+    });
+
+    it('rejects malformed request lines with 400', async () => {
+        await boundedMap<(path: string) => string, void>([
+            (path) => `GET  ${path} HTTP/1.1`,
+            (path) => `GET ${path}  HTTP/1.1`,
+            (path) => `GET ${path} HTTP/1.1 `,
+            (path) => `GET ${path} http/1.1`,
+            (path) => `GET ${path} HTTP/1`,
+            (path) => `GET ${path} HTTP/1.10`,
+            (path) => `GET ${path} HTTP/x.1`,
+            (path) => `GET ${path} HTTPS/1.1`,
+            (path) => `GET ${path}`,
+            (path) => `GET\t${path} HTTP/1.1`,
+            (path) => ` ${path} HTTP/1.1`,
+            (path) => `G@T ${path} HTTP/1.1`,
+            (path) => `G\xc9T ${path} HTTP/1.1`,
+            () => 'GET',
+            () => 'OPTIONS * HTTP/1.1',
+            () => 'CONNECT x:80 HTTP/1.1',
+            /* Another version does not make a malformed line well formed */
+            (path) => `GET ${path} b HTTP/1.0`,
+            (path) => `GET http://x${path} HTTP/1.0`,
+            (path) => `GET ${path}\xe9 HTTP/1.0`
+        ], (line) => expectRefused({ line }));
+    });
+
+    it('rejects well formed request lines of other versions with 505', async () => {
+        await boundedMap(['0.9', '1.0', '1.2', '2.0', '9.9'], async (version) => {
+            expect(await probe({ line: (path) => `GET ${path} HTTP/${version}` })).toMatchObject({
+                dispatched: false, ended: true, second: false, status: ['HTTP/1.1 505 HTTP Version Not Supported']
+            });
+        });
+    });
+
+    it('gives the same answer when request lines and headers are split at every offset', async () => {
+        let length = 'POST /probe/1234 HTTP/1.1\r\nHost: x\r\nX-A: b\r\n\r\n'.length;
+
+        await boundedMap(offsets(length), (at) => expectAccepted({ headers: ['X-A: b'], split: { at, from: 'start' } }));
+        await boundedMap(offsets(length), async (at) => {
+            expect((await probe({ line: (path) => `GET ${path} HTTP/1.0`, split: { at, from: 'start' } })).status).toEqual(['HTTP/1.1 505 HTTP Version Not Supported']);
+        });
+        await boundedMap(offsets(length), (at) => expectRefused({ line: (path) => `GET ${path} HTTP/1.1x`, split: { at, from: 'start' } }));
+        await boundedMap(offsets(length), (at) => expectRefused({ headers: [': b'], split: { at, from: 'start' } }));
+    }, 30000);
 
     it('routes a 100-segment URL to 404', async () => {
         let deep = await raw(server.port, get('/' + Array.from({ length: 100 }, () => 'x').join('/')));
@@ -302,13 +428,109 @@ describe('headers', () => {
         expect(status(result.data).at(-1)).toBe('HTTP/1.1 413 Payload Too Large');
     });
 
-    it('accepts transfer-encoding combinations as chunked', async () => {
-        let gzipChunked = await raw(server.port, 'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n'),
-            chunkedIdentity = await raw(server.port, 'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n');
+    it('accepts transfer-encodings that end with chunked, and passes the value on unchanged', async () => {
+        await boundedMap(['chunked', 'CHUNKED', 'gzip, chunked', 'GZip ,\tChunked', 'gzip,chunked', 'x;a="b, c\\", chunked", chunked', ', chunked,'], async (value) => {
+            let input = { body: '5\r\nhello\r\n0\r\n\r\n', headers: [`Transfer-Encoding: ${value}`] };
 
-        /* Upstream behavior: TE combinations, including non-final chunked, are treated leniently as chunked. */
-        expect(status(gzipChunked.data)).toEqual(['HTTP/1.1 200 OK']);
-        expect(status(chunkedIdentity.data)).toEqual(['HTTP/1.1 200 OK']);
+            await expectAccepted(input, 'hello');
+            expect((await probe(input)).text).toContain(`[${value}] got hello`);
+        });
+    });
+
+    it('rejects transfer-encodings that do not end with exactly one chunked', async () => {
+        await boundedMap([
+            '', ' ', ',', 'identity', 'gzip', 'xchunked', 'x-chunked', 'gzip, xchunked', 'gzip chunked', 'chunkedx', 'chunked, identity', 'chunked, gzip',
+            'chunked, chunked', 'chunked, gzip, chunked', 'Chunked,CHUNKED', 'chunked;a=b', 'chunked;a=b, chunked', '"chunked"', 'x;a="b, chunked'
+        ], (value) => expectRefused({ body: '0\r\n\r\n', headers: [`Transfer-Encoding: ${value}`] }));
+    });
+
+    it('rejects content-length together with transfer-encoding even when either is empty', async () => {
+        await boundedMap([['5', 'chunked'], ['', 'chunked'], ['5', ''], ['', '']], async ([length, encoding]) => {
+            await expectRefused({ body: '0\r\n\r\n', headers: [`Content-Length: ${length}`, `Transfer-Encoding: ${encoding}`] });
+            await expectRefused({ body: '0\r\n\r\n', headers: [`Transfer-Encoding: ${encoding}`, `Content-Length: ${length}`] });
+        });
+    });
+
+    it('rejects invalid content-lengths before the handler runs', async () => {
+        await boundedMap(['', ' ', '+5', '-5', '5a', '0x5', '5 5', '5, 5', '5.0', '1234567890123456789'], (value) => {
+            return expectRefused({ body: 'hello', headers: [`Content-Length: ${value}`] });
+        });
+    });
+
+    it('accepts valid content-lengths', async () => {
+        await expectAccepted({ headers: ['Content-Length: 0'] });
+        await expectAccepted({ body: 'hello', headers: ['Content-Length: 5'] }, 'hello');
+        await expectAccepted({ body: 'hello', headers: ['Content-Length:  005\t'] }, 'hello');
+
+        /* The largest value must not reach the bits that hold chunked state: all that follows is body */
+        expect(await probe({ headers: ['Content-Length: 999999999999999999'] })).toMatchObject({ completed: false, dispatched: true, second: false, status: [] });
+    });
+
+    it('rejects empty header names', async () => {
+        await boundedMap([
+            [':'],
+            [': v'],
+            [': v', 'X-A: 1'],
+            ['X-A: 1', ': v'],
+            /* These must not be hidden from the duplicate and framing checks */
+            [': v', 'Host: y'],
+            [': v', 'Transfer-Encoding: chunked']
+        ], (headers) => expectRefused({ body: '0\r\n\r\n', headers }));
+
+        expect(status((await raw(server.port, get('/hello', [': v', 'Host: x']))).data)).toEqual(['HTTP/1.1 400 Bad Request']);
+    });
+
+    it('rejects a bare CR in header values', async () => {
+        await boundedMap(['X-A: a\rb', 'X-A: a\r', 'X-A: \rb', 'X-A: a\r\rb', 'X-A: a\rX-B: b'], async (header) => {
+            await expectRefused({ headers: [header] });
+            await expectRefused({ headers: [header, 'X-C: c'] });
+        });
+    });
+
+    it('rejects a bare CR in header values split at every offset', async () => {
+        let before = helloRequests,
+            length = 'POST /probe/1234 HTTP/1.1\r\nHost: x\r\nX-A: a\rb\r\n\r\n'.length;
+
+        await boundedMap(['X-A: a\rb', 'X-A: a\r'].flatMap((header) => offsets(length).map((at) => [header, at] as const)), ([header, at]) => {
+            return expectRefused({ headers: [header], split: { at, from: 'start' } });
+        });
+        await boundedMap(['a\rb', 'a\r'].flatMap((host) => offsets(get('/hello', [`Host: ${host}`]).length).map((at) => [host, at] as const)), async ([host, at]) => {
+            let data = get('/hello', [`Host: ${host}`]) + get('/hello'),
+                result = await raw(server.port, [data.slice(0, at), data.slice(at)], { delay: 25 });
+
+            expect({ ended: result.ended, status: status(result.data) }, JSON.stringify([host, at])).toEqual(REJECTED);
+        });
+
+        expect(helloRequests).toBe(before);
+    }, 20000);
+
+    it('waits for the LF when header lines are split between CR and LF', async () => {
+        let request = get('/header', ['Host: x', 'X-A: a', 'X-B: b']);
+
+        for (let at = request.indexOf('\r'); at >= 0; at = request.indexOf('\r', at + 1)) {
+            let result = await raw(server.port, [request.slice(0, at + 1), request.slice(at + 1)], { delay: 25 });
+
+            expect(status(result.data), `${at}`).toEqual(['HTTP/1.1 200 OK']);
+            expect(result.data.toString(), `${at}`).toContain('[a]');
+        }
+    });
+
+    it('rejects invalid host values with 400', async () => {
+        let before = helloRequests;
+
+        await boundedMap(['', ' ', 'a b', 'a\tb', 'a,b', 'a, b', 'user@a', 'a/b', 'http://a', 'a?b', 'a#b', 'a\\b', 'a\rb', 'a\r', 'a\x7f', 'a\x80', '\xe9'], async (host) => {
+            let result = await raw(server.port, Buffer.from(get('/hello', [`Host: ${host}`]) + get('/hello'), 'latin1'));
+
+            expect({ ended: result.ended, status: status(result.data) }, host).toEqual(REJECTED);
+        });
+
+        expect(helloRequests).toBe(before);
+    });
+
+    it('accepts valid host values', async () => {
+        await boundedMap(['x', 'example.com', 'example.com:8080', '127.0.0.1', '[::1]:3000', '[::1]', 'a_b-c.d', 'xn--bcher-kva.example', 'a%20b', '  x\t'], async (host) => {
+            expect(status((await raw(server.port, get('/hello', [`Host: ${host}`]))).data), host).toEqual(['HTTP/1.1 200 OK']);
+        });
     });
 });
 
@@ -544,6 +766,122 @@ describe('bodies', () => {
         expect(status(result.data)).toEqual(['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK']);
         expect(result.data.toString()).toContain('got hello');
         expect(result.data.toString()).toContain('Hello World!');
+    });
+
+    it('rejects chunk size lines without a size', async () => {
+        await boundedMap(['\r\n\r\n', ';x\r\n\r\n', ' \r\n\r\n', '5\r\nhello\r\n\r\n\r\n', '5\r\nhello\r\n;x\r\n\r\n'], (body) => expectBodyRefused(body));
+    });
+
+    it('rejects chunk size lines that do not end in CRLF', async () => {
+        await boundedMap([
+            '5\nhello\r\n0\r\n\r\n', '5;x\nhello\r\n0\r\n\r\n', '5\rhello\r\n0\r\n\r\n', '5\r\rhello\r\n0\r\n\r\n', '5\r\r\nhello\r\n0\r\n\r\n',
+            '5;x\rhello\r\n0\r\n\r\n', '5;x\ry\r\nhello\r\n0\r\n\r\n', '5\r\nhello\r\n0\n\r\n', '5\r\nhello\r\n0\r\r\n', '5\r\nhello\n0\r\n\r\n'
+        ], (body) => expectBodyRefused(body));
+    });
+
+    it('rejects control characters in chunk extensions', async () => {
+        await boundedMap(['\0', '\x01', '\x08', '\n', '\x0b', '\x1f', '\x7f', '\r'], async (byte) => {
+            await expectBodyRefused(`5;a=${byte}b\r\nhello\r\n0\r\n\r\n`);
+            await expectBodyRefused(`5;a="${byte}b"\r\nhello\r\n0\r\n\r\n`);
+        });
+
+        /* CVE-2026-2332: a quoted CRLF ends the line all the same, so the rest is chunk data */
+        await expectBodyRefused('1;a="\r\nXX\r\n0\r\n\r\n"\r\nhello\r\n0\r\n\r\n');
+    });
+
+    it('ignores valid chunk extensions', async () => {
+        await boundedMap([';a', ';a=b', ';a="b;c, \\"d\\""', ';a=\t"b"', ';a;b=c;d="\xe9"'], (extension) => {
+            return expectAccepted({ body: `5${extension}\r\nhello\r\n0${extension}\r\n\r\n`, headers: ['Transfer-Encoding: chunked'] }, 'hello');
+        });
+    });
+
+    it('limits the chunk extensions of a request to 16 KB', async () => {
+        let headers = ['Transfer-Encoding: chunked'],
+            chunk = (bytes: number): string => `1;${'a'.repeat(bytes - 1)}\r\nx\r\n`,
+            end = '0\r\n\r\n';
+
+        await expectAccepted({ body: chunk(16384) + end, headers }, 'x');
+        await expectAccepted({ body: chunk(8192) + chunk(8192) + end, headers }, 'xx');
+        await expectBodyRefused(chunk(16385) + end);
+        await expectBodyRefused(chunk(8192) + chunk(8193) + end);
+        await expectBodyRefused(chunk(1000).repeat(17) + end);
+        await expectBodyRefused(chunk(16385) + end, 9000);
+
+        /* Refused as soon as the limit is passed, without waiting for the end of the line */
+        expect((await raw(server.port, `POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;${'a'.repeat(17000)}`)).ended).toBe(true);
+    });
+
+    it('resets the chunk extension and trailer limits for every request', async () => {
+        let request = `POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;${'a'.repeat(10000)}\r\nx\r\n0\r\nX: ${'a'.repeat(10000)}\r\n\r\n`,
+            result = await raw(server.port, request.repeat(3));
+
+        expect(status(result.data)).toEqual(['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK', 'HTTP/1.1 200 OK']);
+    });
+
+    it('rejects malformed trailers', async () => {
+        await boundedMap([
+            '\n', '\r\r\n', '\rX: 1\r\n\r\n', 'X: 1\n\r\n', 'X: 1\r\n\n', 'X: 1\n\n', 'X: 1\rY: 2\r\n\r\n', 'X: 1\r\r\n\r\n', 'X: 1\r\n\rY: 2\r\n\r\n',
+            'X: \0\r\n\r\n', '\0\r\n\r\n', 'X: 1\r\nY: \0\r\n\r\n'
+        ], (trailers) => expectBodyRefused(`5\r\nhello\r\n0\r\n${trailers}`));
+    });
+
+    it('limits the trailer section to 16 KB', async () => {
+        let headers = ['Transfer-Encoding: chunked'],
+            line = (bytes: number): string => `X: ${'a'.repeat(bytes - 5)}\r\n`;
+
+        await expectAccepted({ body: `1\r\nx\r\n0\r\n${line(16384)}\r\n`, headers }, 'x');
+        await expectAccepted({ body: `1\r\nx\r\n0\r\n${line(8192)}${line(8192)}\r\n`, headers }, 'x');
+        await expectBodyRefused(`1\r\nx\r\n0\r\n${line(16385)}\r\n`);
+        await expectBodyRefused(`1\r\nx\r\n0\r\n${line(8192)}${line(8193)}\r\n`);
+        await expectBodyRefused(`1\r\nx\r\n0\r\n${line(16385)}\r\n`, 9000);
+    });
+
+    it('accepts chunk size lines with an extension and trailers split at every offset', async () => {
+        let body = '5;a="b"\r\nhello\r\n0;c\r\nX-T: 1\r\nX-U: 2\r\n\r\n';
+
+        await boundedMap(offsets(body.length), (at) => expectAccepted({ body, headers: ['Transfer-Encoding: chunked'], split: { at, from: 'body' } }, 'hello'));
+    });
+
+    it('accepts a chunked request sent one byte at a time', async () => {
+        let id = `${++probes}`,
+            request = `POST /probe/${id} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n05;a="b"\r\nhello\r\n0\r\nX-T: 1\r\n\r\n`,
+            result = await raw(server.port, Array.from(request + get('/hello')), { delay: 3 });
+
+        expect(status(result.data)).toEqual(['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK']);
+        expect(result.data.toString()).toContain('got hello');
+    });
+
+    it('rejects malformed chunked bodies split at every offset', async () => {
+        let bodies = [
+                '5\nhello\r\n0\r\n\r\n', '5;a="b"\nhello\r\n0\r\n\r\n', '5\rXhello\r\n0\r\n\r\n', '\r\n\r\n', ';x\r\n\r\n', '5\r\nhello\r\n0\r\nX: 1\n\r\n', '5\r\nhello\r\n0\r\nX: 1\r\n\n',
+                '5\r\nhello\r\n0\r\n\rX\r\n\r\n'
+            ];
+
+        await boundedMap(bodies.flatMap((body) => offsets(body.length).map((at) => [body, at] as const)), ([body, at]) => expectBodyRefused(body, at));
+    }, 20000);
+
+    it('does not report a chunked body as complete until its trailers are', async () => {
+        let id = `${++probes}`;
+
+        await raw(server.port, `POST /probe/${id} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX: 1\r\n`, { timeout: 300 });
+
+        expect(dispatched.has(id)).toBe(true);
+        expect(completed.has(id)).toBe(false);
+    });
+
+    it('rejects chunk sizes that would reach the chunk state bits', async () => {
+        await boundedMap(['FFFFFFFFFFFFFFE', 'FFFFFFFFFFFFFFF', '1000000000000000', 'FFFFFFFFFFFFFFFF', '10000000000000000'], (size) => expectBodyRefused(`${size}\r\n`));
+
+        /* The chunk data must not be dispatched as a request, also when the response was sent before the body arrived */
+        let before = helloRequests,
+            chunk = `GET /hello HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFF\r\n`,
+            result = await raw(server.port, chunk + get('/hello'));
+
+        expect(result.ended).toBe(true);
+        expect(helloRequests).toBe(before + 1);
+
+        /* The largest size: all that follows is body */
+        expect(await probe({ body: '0FFFFFFFFFFFFFFD\r\n', headers: ['Transfer-Encoding: chunked'] })).toMatchObject({ completed: false, dispatched: true, second: false, status: [] });
     });
 
     it('rejects non-numeric content lengths with 400', async () => {
