@@ -1,10 +1,11 @@
 {
     "outdir": "/reports",
     "servers": [
-        {
-            "agent": "uws",
-            "url": "ws://127.0.0.1:9001"
-        }
+        { "agent": "uws", "url": "ws://127.0.0.1:9001" },
+        { "agent": "uws, TLS, compression", "url": "wss://127.0.0.1:9002" },
+        { "agent": "uws, compression", "url": "ws://127.0.0.1:9003" },
+        { "agent": "uws, pubsub", "url": "ws://127.0.0.1:9004" },
+        { "agent": "uws, TLS, pubsub", "url": "wss://127.0.0.1:9005" }
     ],
     "cases": ["*"],
     "exclude-cases": [],

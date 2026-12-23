@@ -7,14 +7,16 @@ import { describe, expect, it } from 'vitest';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const tsc = join(root, 'node_modules', '@esportsplus', 'typescript', 'bin', 'tsc');
-const nativeBinaryExists = existsSync(join(root, 'dist', `uws_${process.platform}_${process.arch}_${process.versions.modules}.node`));
+// The name of a musl binary has _musl before the ABI.
+const nativeBinaryExists = existsSync(join(root, 'dist')) && readdirSync(join(root, 'dist'))
+  .some((file) => file.startsWith(`uws_${process.platform}_${process.arch}_`) && file.endsWith(`_${process.versions.modules}.node`));
 const examples = [
   'AsyncFunction.ts',
   'AutomaticPortSelection.ts',
   'Backpressure.ts',
-  'Benchmarker.ts',
   'Broadcast.ts',
   'CachedHelloWorld.ts',
+  'DeclarativeResponse.ts',
   'GracefulShutdown.ts',
   'Headers.ts',
   'HelloWorld.ts',

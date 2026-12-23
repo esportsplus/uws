@@ -194,7 +194,7 @@ do_test_asan() {
 do_autobahn() {
     do_sync
     do_build
-    echo "--- Running Autobahn fuzzingclient (Docker) against a uWS echo server ---" >&2
+    echo "--- Running Autobahn fuzzingclient (Docker) against the uWS echo servers ---" >&2
 
     # Single-quoted heredoc: everything expands on the box. Reports land outside
     # the synced tree so rsync --delete never touches them.
@@ -204,12 +204,13 @@ cd "$HOME/uws"
 REPORTS="$HOME/uws-autobahn-reports"
 rm -rf "$REPORTS"; mkdir -p "$REPORTS"
 
+bash scripts/gen-test-certs.sh
 node --import tsx test/autobahn/echo-server.ts > /tmp/uws-echo.log 2>&1 &
 ECHO_PID=$!
 trap 'kill $ECHO_PID 2>/dev/null || true' EXIT
 
 for i in $(seq 1 40); do
-    timeout 1 bash -c '</dev/tcp/127.0.0.1/9001' 2>/dev/null && break
+    timeout 1 bash -c '</dev/tcp/127.0.0.1/9005' 2>/dev/null && break
     sleep 0.5
 done
 

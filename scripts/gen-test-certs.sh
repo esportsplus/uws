@@ -5,7 +5,7 @@ set -euo pipefail
 export MSYS2_ARG_CONV_EXCL='/CN='
 
 # Generate the test TLS material into a throwaway directory (default .tmp/, which
-# is gitignored) so no certificates are committed. Run automatically by the
+# is gitignored) so no certificates are committed. Delete it for new ones. Run automatically by the
 # vitest globalSetup (test/setup/certs.ts) and available manually via `pnpm certs`.
 #
 #   - cert.pem / key.pem: a generic self-signed leaf (unencrypted key) used by the
@@ -15,6 +15,22 @@ export MSYS2_ARG_CONV_EXCL='/CN='
 output_dir="${1:-.tmp}"
 ca_dir="$output_dir/test-ca"
 mkdir -p "$ca_dir"
+
+# Test runs in the same checkout may start at the same time.
+lock="$output_dir/certs.lock"
+until mkdir "$lock" 2>/dev/null; do
+    if [ "$SECONDS" -gt 60 ]; then
+        echo "gen-test-certs: delete $lock if nothing else is generating certificates" >&2
+        exit 1
+    fi
+    sleep 0.2
+done
+trap 'rmdir "$lock"' EXIT
+
+# Keep what is there, as another test run may be using it. client.pem is written last.
+if [ "$ca_dir/client.pem" -nt "$0" ]; then
+    exit 0
+fi
 
 # --- Generic self-signed leaf (cert.pem / key.pem) ---
 # -nodes keeps key.pem an unencrypted PKCS8 "BEGIN PRIVATE KEY"; test/ssl.test.ts

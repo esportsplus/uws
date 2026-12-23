@@ -99,18 +99,18 @@ jobs:
       - name: Generate test certificates
         run: pnpm certs
       - name: Start Autobahn servers
-        run: pnpm exec tsx test/Autobahn.ts &
+        run: pnpm exec tsx test/autobahn/echo-server.ts &
       - name: Wait for servers
         run: npx --yes wait-on --timeout 60000 tcp:9001 tcp:9002 tcp:9003 tcp:9004 tcp:9005
       - name: Run Autobahn fuzzing client
         run: |
           mkdir -p reports
           docker run --rm --network host \
-            -v "$PWD/test/fuzzingclient.json:/fuzzingclient.json" \
+            -v "$PWD/test/autobahn:/config:ro" \
             -v "$PWD/reports:/reports" \
-            crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074 wstest -m fuzzingclient -s /fuzzingclient.json
+            crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074 wstest -m fuzzingclient -s /config/fuzzingclient.json
       - name: Check for failed cases
-        run: node --import tsx test/autobahn/report.ts reports/servers/index.json
+        run: node --import tsx test/autobahn/report.ts reports/index.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -175,4 +175,20 @@ jobs:
         with:
           name: extended-native
           path: dist
-      - run: pnpm bench >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore the binary of the previous run
+        uses: actions/cache@v4
+        with:
+          path: .tmp/bench
+          key: bench-${{ github.run_id }}
+          restore-keys: bench-
+      - name: Bench
+        run: |
+          pnpm certs
+          binary=$(basename dist/*.node)
+          before=()
+          if [ -f ".tmp/bench/$binary" ]; then before=("--before=.tmp/bench/$binary"); fi
+          for bench in http ws ws-client; do pnpm --silent "bench:$bench" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; done
+          pnpm --silent bench:cpu "${before[@]}" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p .tmp/bench
+          rm -f .tmp/bench/*
+          cp "dist/$binary" .tmp/bench/
