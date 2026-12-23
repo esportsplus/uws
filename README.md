@@ -1,65 +1,189 @@
 # @esportsplus/uws
 
-Private fork of [uWebSockets.js](https://github.com/uNetworking/uWebSockets.js) by Alex Hultman / uNetworking AB, with the [uWebSockets](https://github.com/uNetworking/uWebSockets) C++ engine and the [uSockets](https://github.com/uNetworking/uSockets) C event loop flattened into this single repository. Upstream git history is not carried; this tree is maintained independently from the point of the fork.
+A fast HTTP and WebSocket server for Node.js, with an outbound WebSocket client. It is a private fork of [uWebSockets.js](https://github.com/uNetworking/uWebSockets.js) with the C++ engine in this repository.
 
-Fork point:
+- [Install](#install)
+- [HTTP](#http)
+- [WebSockets](#websockets)
+- [TLS](#tls)
+- [Behind Cloudflare](#behind-cloudflare)
+- [WebSocket client](#websocket-client)
+- [Limits and strict parsing](#limits-and-strict-parsing)
+- [Differences from uWebSockets.js](#differences-from-uwebsocketsjs)
+- [Development](#development)
+- [Origin](#origin)
 
-This fork uses its own version sequence starting at `0.0.1`, with a fresh main
-history. Earlier `20.67.x` npm releases remain available; `latest` follows the new
-sequence. Upstream versions below identify provenance, not this package's version.
+The full API is documented in [`src/types.ts`](src/types.ts), and [`storage/examples/`](storage/examples) has a runnable example of most features.
 
-| Component | Upstream commit | Date |
+## Install
+
+Needs Node.js 26 and an npm account with access to this private package.
+
+```
+pnpm add @esportsplus/uws
+```
+
+It ships compiled for Windows x64, macOS x64 and ARM64, Linux x64 and ARM64 with glibc 2.38 or newer (Debian 13, Ubuntu 24.04), and Linux x64 with musl (Alpine).
+
+## HTTP
+
+```ts
+import { App } from '@esportsplus/uws';
+
+App()
+    .get('/users/:id', (res, req) => {
+        res.end(`User ${req.getParameter('id')}`);
+    })
+    .get('/report', async (res) => {
+        let aborted = false;
+
+        res.onAborted(() => { aborted = true; });
+
+        let report = await createReport();
+
+        if (!aborted) {
+            res.cork(() => { res.writeHeader('content-type', 'application/json').end(report); });
+        }
+    })
+    .listen(9001, (socket) => {
+        console.log(socket ? 'Listening on port 9001' : 'Could not listen on port 9001');
+    });
+```
+
+- **`req` is only valid until the handler returns or awaits.** Read what you need from it first.
+- **A handler that does not respond right away must call `res.onAborted`**, and must not touch `res` once that has run.
+- **Request bodies** are read with `res.collectBody(maxSize, handler)`, or in chunks with `res.onData`. Copy a chunk with `slice(0)` to keep it.
+
+## WebSockets
+
+```ts
+app.ws('/*', {
+    open: (ws) => { ws.subscribe('prices'); },
+    message: (ws, message, isBinary) => { ws.send(message, isBinary); }
+});
+
+app.publish('prices', JSON.stringify(prices));
+```
+
+`app.publish` reaches every subscriber of a topic, and `ws.publish` every subscriber but itself. Both only reach connections of the same app, so with worker threads, pass the message to each thread and publish it there.
+
+These settings are per route:
+
+| Setting | Default | |
 |---|---|---|
-| uWebSockets.js v20.67.0 | `faf115275bb9c55edf739a06406849e42e89ec04` | 2026-07-08 |
-| uWebSockets | `fe7c01a477b688a7743f754fee33bdd78d52ad91` | 2026-07-07 |
-| uSockets | `86097c490263ab662d62e8e7b541390bdec7d149` | 2026-04-13 |
+| `maxPayloadLength` | 16 KB | A client that sends a larger message is disconnected |
+| `maxBackpressure` | 64 KB | Messages to a client that is this far behind are dropped |
+| `idleTimeout` | 120 seconds | Pings are sent automatically to keep healthy connections open |
+| `compression` | `true` | See below |
 
-## Layout
+### Compression
 
-```
-native/addon/          Node addon (JS <-> C++ boundary)
-native/uwebsockets/    HTTP, WebSocket, pub/sub, router (header-only C++)
-native/usockets/       event loop, sockets, TLS glue (C)
-src/                   TypeScript entry point and API typings
-src/native.ts          fetches pinned third-party deps into deps/ and compiles dist/*.node
-build/                 emitted JavaScript and declarations (tsc, published)
-dist/                  compiled addon, one file per platform, arch and Node ABI
-bench/                 autocannon and WebSocket echo harnesses
-test/                  Vitest suite, closure smoke test, Autobahn and Hammer scripts
-storage/examples/      carried over from upstream
-```
+There is nothing to configure. It is used with every client that supports it, and needs no compression memory per connection.
 
-Third-party dependencies (BoringSSL, Node headers) are not vendored. `src/native.ts` fetches them at the commits pinned at the top of that file.
+- **`publish`** compresses text of 1 KB or more, once for all subscribers. Smaller text and binary are sent as they are.
+- **`send`** does not compress, as every send would pay for its own compression. Pass `true` as its third argument for a large one-off message: `ws.send(snapshot, false, true)`.
+- **Received messages** are compressed if the client chooses to. Browsers compress all of them.
 
-## Build
+Set `compression: false` on a route that receives a very large number of small messages, as unpacking costs about 2 µs each. Also do so where one message holds both a secret and text that a user controls, since its compressed size can leak the secret.
 
-The native addon and the TypeScript entry point are built separately.
+## TLS
 
-Use Node.js 26 and pnpm 11.10.0. Published packages include six Node 26 ABI 147
-binaries: Windows x64, macOS x64/ARM64, Linux glibc x64/ARM64, and Linux musl x64.
-Install this private package with an npm account that has access:
+```ts
+import { SSLApp } from '@esportsplus/uws';
 
-```
-pnpm add @esportsplus/uws@latest
+SSLApp({ cert_file_name: 'cert.pem', key_file_name: 'key.pem' });
 ```
 
-Native addon requirements: clang 18+, cmake, ninja, git, Go (BoringSSL). Windows additionally needs the MSVC build tools environment and NASM.
+Use `addServerName` to serve other domains with certificates of their own.
+
+## Behind Cloudflare
+
+- **Set `keepAliveTimeout: 920`** in `App()` or `SSLApp()`. This is how many seconds a connection may wait for its next request, from 8 to 960. Cloudflare reuses connections for up to 900 seconds, so this saves TLS handshakes and avoids closing a connection just as it is reused. Keep the default of 10 if clients connect directly, as every idle connection costs memory. New connections and slow or stalled requests always get 10 seconds.
+- **Read the visitor's IP from `req.getHeader('cf-connecting-ip')`.** `res.getRemoteAddressAsText()` returns Cloudflare's. Anyone who can reach the server directly can forge this header, so only accept connections from Cloudflare.
+
+## WebSocket client
+
+Connects to another WebSocket server. That server sees an ordinary connection. Use `WebSocketClient` for `ws://` and `SSLWebSocketClient` for `wss://`.
+
+```ts
+import { SSLWebSocketClient } from '@esportsplus/uws';
+
+const client = SSLWebSocketClient();
+
+client.connect('wss://exchange.example/feed', {
+    open: (ws) => { ws.send('subscribe:prices'); },
+    message: (_ws, message, isBinary) => { app.publish('prices', message, isBinary); },
+    failed: (error) => { console.error(error.code, error.message); }
+});
+```
+
+It has the handlers and methods of a server connection, except for topics and compression. Pass messages on to your own users with `app.publish`, as above.
+
+- **Reconnecting** is automatic after a drop or a failed attempt. The wait starts at 250 ms or less and grows to 30 seconds at most. `open` runs on every new connection, so subscribe in there. Messages from while it was disconnected are lost.
+- **It stops** when your code calls `ws.close()`, `ws.end()` or `client.close()`. Pass `reconnect: false` for a one-off connection.
+- **To switch to a backup server**, call `connect()` with its URL from `close` or `failed`. This redirects the connection rather than adding a second one.
+- **Messages up to 100 MB** are accepted. Change that with `maxPayloadLength`.
+- **Certificates** are verified against those that Node trusts, including `NODE_EXTRA_CA_CERTS`. Pass `ca_file_name` or `ca_pem` to use your own, or `reject_unauthorized: false` for a self-signed development server.
+- **Timeouts:** `connectTimeout` and `handshakeTimeout` are 10,000 ms each.
+- **Proxies:** pass `proxy: 'http://user:pass@host:port'` to the client or to `connect()`. With `wss://`, the proxy cannot read the traffic.
+- **Errors** before a connection opens go to `failed`, with a `code` listed under `ConnectError` in `src/types.ts`. An invalid URL or header, or `connect()` after `client.close()`, throws instead. Redirects are not followed; the target is in `error.headers.location`.
+
+In a worker thread, a DNS lookup that is still running delays the thread's exit until it finishes.
+
+## Limits and strict parsing
+
+Request headers may take up 16 KB, which `maxHeaderSize` in `App()` or `SSLApp()` changes, and there may be 98 of them. Anything over is answered with `431`. Like `keepAliveTimeout`, it cannot be set per domain with `addServerName`.
+
+A request that is malformed, or unclear about where it ends, is answered with `400` and the connection is closed. This keeps the server and a proxy in front of it from reading the same bytes as different requests.
+
+- **Request line:** `METHOD /target HTTP/1.1`, with single spaces. The target must start with `/` and be printable ASCII, so `GET http://host/path` and `OPTIONS *` are refused. Other versions, such as `HTTP/1.0`, get `505`.
+- **Headers:** names cannot be empty, and values cannot contain control characters other than tab.
+- **`Host`** is required exactly once. It cannot be empty or contain whitespace, control or non-ASCII characters, or any of `, @ / ? # \`.
+- **`Content-Length`** must be 1 to 18 digits. It cannot be repeated or combined with `Transfer-Encoding`.
+- **`Transfer-Encoding`** must end with `chunked`, listed once and without parameters. `gzip, chunked` is accepted, but the body is not decompressed.
+- **Chunked bodies:** sizes must be hexadecimal and lines must end in CRLF. Extensions are ignored and trailers discarded, up to 16 KB each.
+
+A chunked body arrives after its handler has started. If it turns out to be malformed, the handler gets `onAborted` instead of a last chunk.
+
+## Differences from uWebSockets.js
+
+- `WebSocketClient` and `SSLWebSocketClient` are new.
+- Compression is on by default and `compression` is a boolean. Constants such as `SHARED_COMPRESSOR` are gone.
+- `keepAliveTimeout`, `maxHeaderSize` and `res.collectBody` are new. The `UWS_HTTP_MAX_HEADERS_SIZE` environment variable is gone.
+- `res.tryEnd` returns a number: bit 0 is set if the write succeeded, bit 1 if the response is complete.
+- `getRemoteAddressAsText` and `getProxiedRemoteAddressAsText` return strings.
+- The cached `get` overload, descriptor apps and child apps are gone.
+- Request parsing is stricter, as described above.
+
+On Linux, several worker threads can listen on the same port and the kernel spreads connections over them. Windows does not do this; run one port per worker behind a proxy there.
+
+## Development
 
 ```
-pnpm build:native
+native/addon/          Node addon, between JavaScript and C++
+native/uwebsockets/    HTTP, WebSocket, topics and routing (C++)
+native/usockets/       event loop, sockets and TLS (C)
+src/                   TypeScript entry point and types
+src/native.ts          downloads BoringSSL and the Node headers, compiles dist/*.node
+test/                  tests, plus Autobahn and Hammer scripts
+bench/                 benchmarks
+storage/examples/      examples
 ```
 
-Produces `dist/uws_<platform>_<arch>[_musl]_<abi>.node` for every Node version listed in `src/native.ts`. Local builds target the host architecture; macOS builds both x64 and ARM64.
+### Build
 
-The compiler and linker can be overridden with environment variables, for example when clang is not installed under the default name or when the system linker lacks the LLVM LTO plugin:
+Use pnpm 11.10.0. The addon also needs clang 18 or newer, CMake, Ninja, Git and Go, and on Windows a Visual Studio developer prompt and NASM.
 
 ```
-UWS_CC=clang UWS_CXX=clang++ UWS_LD=lld pnpm build:native
+pnpm build:native    # dist/*.node for this machine
+pnpm build           # JavaScript and types in build/
 ```
 
-Linux is the primary development platform; the addon links with LTO there. The default Linux compiler commands are `clang-18` and `clang++-18`. Install the native build requirements above or override the compiler commands for your toolchain.
+Set `UWS_CC`, `UWS_CXX` and `UWS_LD` if clang has another name or the system linker cannot do LTO. On Linux they default to `clang-18`, `clang++-18` and the system linker.
 
-## Test
+### Test
+
+Build the addon first.
 
 ```
 pnpm typecheck
@@ -67,143 +191,32 @@ pnpm test
 pnpm smoke
 ```
 
-`pnpm test` runs the vitest suite in `test/**/*.test.ts` against `dist/`, so the addon must be built first. The suite is the behavioural baseline of the fork point: tests whose names end in `(upstream quirk)` or `(upstream bug)` pin current behaviour on purpose and are updated deliberately when a roadmap item changes it.
+`UWS_SLOW_TESTS=1` adds the tests that wait for timeouts, and `UWS_NET_TESTS=1` those that need more of the network, such as IPv6.
 
-## Bench
+### Bench
 
 ```
-pnpm bench:http
+pnpm bench:http      # against node:http
 pnpm bench:ws
 ```
 
-Both spawn the server in a child process and print a markdown table. `bench:http` compares `uws` with `node:http` through autocannon; `bench:ws` floods echo sockets from worker threads. Options are passed as `--connections=`, `--pipelining=`, `--duration=`, `--workers=`, `--size=` and `--servers=`.
+Both accept `--connections=`, `--duration=`, `--pipelining=`, `--servers=`, `--size=` and `--workers=`.
 
-The published JavaScript entry point and declarations are emitted from `src/` into `build/`:
+### Release
 
-```
-pnpm build
-```
+A push to `main` bumps the version, builds and tests every platform, and publishes to npm if all of that passes. A commit starting with `feat` or `refactor` bumps the minor version, any other the patch version.
 
-## Usage
+- **To retry only the publishing**, run the `publish to npm` workflow with the ID of the successful build.
+- **To build and publish again**, run the `build` workflow on `main`.
 
-```ts
-import { App } from '@esportsplus/uws';
+The `extended tests` workflow runs the full Autobahn suites and the benchmarks every night. It does not hold up releases.
 
-App().get('/*', (res) => { res.end('Hello World!'); }).listen(9001, () => {});
-```
+## Origin
 
-Async handlers must attach `res.onAborted` before returning and must not use `res` after it fires. The addon installs a default abort handler for a response that returns unresolved without one, solely to invalidate a retained `res` object safely; it does not make asynchronous response handling safe by itself.
+Forked from the versions below, by Alex Hultman and uNetworking AB, and maintained independently since. Their Git history is not included. Versions of this package started over at `0.0.1`; the older `20.67.x` releases on npm are from before that.
 
-This fork deliberately differs from uWebSockets.js v20.67.0 in a few API details:
-
-- `res.tryEnd` returns packed flags rather than a destructurable tuple: bit 0 means the write succeeded and bit 1 means the response completed.
-- `getRemoteAddressAsText` and `getProxiedRemoteAddressAsText` return strings.
-- `res.collectBody` is available as a helper for collecting a request body.
-- The experimental cached `get` overload and the descriptor/child-app APIs have been removed.
-- WebSocket compression is on by default and `compression` is a boolean. The `SHARED_COMPRESSOR`, `DEDICATED_COMPRESSOR*` and other compression constants have been removed.
-
-See `src/types.ts` for the current API surface.
-
-## Request header size
-
-`App()` and `SSLApp()` accept `maxHeaderSize`, the maximum size in bytes of one request's request line plus header block. It defaults to 16384 (Node's `--max-http-header-size` default) and is fixed at construction; requests over the limit are rejected with `431 Request Header Fields Too Large` and the connection is closed. A separate, fixed cap of 98 headers also returns `431` regardless of this value. `maxHeaderSize` is per app and is ignored when passed to `addServerName`, because SNI domains share the app's HTTP context. It supersedes the old `UWS_HTTP_MAX_HEADERS_SIZE` environment variable, which has been removed.
-
-## Keep-alive timeout
-
-`App()` and `SSLApp()` accept `keepAliveTimeout`, the seconds an HTTP connection may wait for its next request before it is closed: 8 to 960, 10 by default. It is per app and ignored when passed to `addServerName`.
-
-Behind Cloudflare, use `keepAliveTimeout: 920`. Cloudflare reuses a connection for up to 900 seconds after its last request, so staying open a little longer saves TLS handshakes and avoids closing a connection just as it is reused. Keep the default for servers that clients reach directly, as every idle connection costs memory.
-
-It only covers the time between requests. A new connection without a request, a request that arrives slowly and a response that is not being read still time out after 10 seconds.
-
-## Strict request parsing
-
-Anything ambiguous about where a request ends, or malformed in a way that proxies and servers are known to disagree about, is answered with `400 Bad Request` and the connection is closed. Requests pipelined behind it are not dispatched. The request line and headers are validated before a route handler runs; a chunked body arrives later, so a handler can already be running when its body is rejected. It then sees `onAborted`, never a last chunk.
-
-- **Request line:** `METHOD /target HTTP/1.1` with single spaces and a CRLF. The method must be a token, and the target must start with `/` and hold only printable ASCII (`!` to `~`). A well-formed line with another version, such as `HTTP/1.0`, gets `505 HTTP Version Not Supported`.
-- **Header names** cannot be empty.
-- **Header values** cannot contain control characters other than tab. That includes a CR without an LF after it.
-- **`Host`** is required exactly once. It cannot be empty or contain whitespace, control or non-ASCII characters, or any of `, @ / ? # \`. Rejecting the comma is deliberately stricter than RFC 3986.
-- **`Transfer-Encoding`** must end with `chunked`, listed once and without parameters. `gzip, chunked` is accepted; the body is unchunked but not decompressed.
-- **`Content-Length`** must be 1 to 18 digits. It cannot be repeated or combined with `Transfer-Encoding`, even if either is empty.
-- **Chunked bodies:** a chunk size needs at least one hex digit, and size lines must end in CRLF. Chunk extensions are ignored, but cannot contain control characters other than tab, and are limited to 16 KB per request.
-- **Trailers** are discarded. They cannot contain NUL or a CR or LF outside a CRLF pair, and are limited to 16 KB. The last chunk is reported to `onData` once the trailers have been received.
-
-## WebSocket compression
-
-There is nothing to configure. Every route negotiates `permessage-deflate` with clients that offer it, using one compressor per thread and no compressor memory per connection.
-
-- **`publish`** compresses text of 1 KB or more, once for all subscribers. Smaller text and binary go out as they are.
-- **`send`** does not compress, because every send would pay for its own compression.
-- **Received messages** are compressed at the client's discretion. Browsers compress every message once compression is negotiated.
-
-There are two optional overrides. Pass `compress` to a single `publish` or `send`, for example `ws.send(snapshot, false, true)` for a large one-off message. Set `compression: false` on a route that receives very many small messages (inflating them costs about 2 µs each), or that puts user-controlled text next to a secret in one message, since the compressed size can then leak the secret.
-
-An outbound `WebSocketClient` never uses compression.
-
-## Outbound WebSocket client
-
-This fork adds an outbound client role alongside the server. `WebSocketClient` dials `ws://`, `SSLWebSocketClient` dials `wss://`, and both use the same handlers (`open`, `message`, `drain`, `close`, `ping`, `pong`, `dropped`) and socket methods (`send`, `end`, `close`, `cork` and so on) as an inbound socket. Pub/sub is for servers only: to pass a message on to your own users, call `app.publish` from the `message` handler. An attempt that never reaches `open` is reported through `failed` with a `ConnectError`.
-
-```ts
-import { WebSocketClient } from '@esportsplus/uws';
-
-const client = WebSocketClient();
-
-client.connect('ws://127.0.0.1:9001', {
-    open: (ws) => { ws.send('hello'); },
-    message: (ws, message, isBinary) => { /* ... */ },
-    failed: (error) => { console.error(error.code, error.message); }
-});
-```
-
-A client connects again by itself after a drop or a failed attempt. It waits 250 ms at first and doubles that up to 30 seconds, less a random part so that many clients do not return at once. `open` runs again on every new connection, so send the server your subscriptions in there. It stops once your own code calls `ws.close()`, `ws.end()` or `client.close()`. There is no need to call `connect()` from `close` or `failed`, but it is safe: the same connection carries on with the URL and settings given, which is also how to switch to a backup server. Messages sent while disconnected are not queued. Pass `reconnect: false` for a one-off connection.
-
-Messages of up to 100 MB are accepted, where a server route takes 16 KB. Change that with `maxPayloadLength`.
-
-`SSLWebSocketClient` verifies the server certificate and hostname by default; when neither `ca_file_name` nor `ca_pem` is supplied it defaults `ca_pem` to Node's default CA set, including `NODE_EXTRA_CA_CERTS` (and the system store when Node is configured to use it), so ordinary public `wss://` endpoints work with no configuration. Pass `rejectUnauthorized: false` (per connect) or `reject_unauthorized: false` (per client) for self-signed development servers. `connectTimeout` and `handshakeTimeout` are milliseconds (both default to 10000). `close()` is terminal, frees the client on the next loop tick, and makes `connect()` throw `CLIENT_CLOSED` immediately. `storage/examples/ReconnectingClient.ts` passes messages from another server on to its own users. See `ClientOptions`, `ConnectBehavior` and `ConnectError` in `src/types.ts`.
-
-An HTTP `CONNECT` proxy can be set per client (`WebSocketClient({ proxy })`) or per connection (`connect(url, { proxy })`, which overrides the client default; pass `proxy: ''` to bypass it for one connection). The proxy URL is `http://[user:pass@]host:port` — `http://` only (no TLS to the proxy itself), port required; userinfo becomes a `Proxy-Authorization: Basic` header. For `wss://` through a proxy, TLS is negotiated end-to-end with the destination inside the tunnel, so certificate and hostname verification always target the destination, never the proxy. A `407` from the proxy surfaces as `failed` with `code: 'PROXY_AUTH'`; any other non-`200` CONNECT response as `code: 'PROXY_STATUS'`.
-
-Connection-phase errors are delivered to `failed`; invalid URLs or headers, and `connect()` after `close()`, throw synchronously instead. Redirects are not followed. A 3xx WebSocket response arrives through `failed` with `code: 'HTTP_STATUS'` and its `headers.location`, so the caller can `client.close()` and connect elsewhere.
-
-Windows/macOS client error codes are validated by CI, not locally. A `WebSocketClient` may be used inside a `worker_thread`, but tearing the worker down mid-connect blocks its exit until the pending DNS lookup returns, bounded by the OS resolver timeout.
-
-## CI and releases
-
-CI releases follow `push to main → bump version → build → publish to npm`.
-The build workflow compiles and tests each native target once and runs ASAN. Publishing downloads
-the binaries and exact source revision from that successful run; it does not repeat
-native compilation or tests. To retry publishing manually, supply the successful
-build run ID. To build and publish manually, dispatch build on main.
-
-BoringSSL libraries are cached by platform and toolchain, including Alpine/musl.
-Compiled addon binaries are also cached by native sources and headers, build script,
-pinned Node headers/ABI, platform, compiler/linker, and build settings. ASAN uses a
-separate cache. Exact hits skip compilation; binary verification and tests still
-run. TypeScript-only, documentation, and test edits can reuse native binaries.
-CI uses two isolated test workers and uploads test timing reports, with the slowest
-tests listed in each platform job's summary. Slow network and timeout tests remain
-part of the release checks; independent long HTTP/WebSocket timeouts overlap.
-The smoke test finishes after verifying all three server and client closures,
-with a deadline that fails if any expected closure is missing.
-
-The `Extended tests` workflow runs full Autobahn server/client suites and benchmarks
-nightly at 10:23 UTC, or on manual dispatch. These jobs share one native build and
-do not block releases. Autobahn reports are uploaded even when a job fails.
-Only one extended run may be active, and its server and client Autobahn suites run
-one at a time. Pushes and completed version bumps cancel outdated extended runs
-without starting new suites. Nightly/manual runs resolve the latest main commit
-once and use that same revision for their native build, tests, and benchmarks.
-
-The first root commit publishes `0.0.1` without a bump. Later pushes use the normal
-version-bump rules. npm publishing uses GitHub OIDC; the npm token is used only for
-private dependency installation. Package validation requires all six binaries.
-
-## Platform notes
-
-Linux is the primary, gated platform. `SO_REUSEPORT` lets several worker threads bind the same port and have the kernel distribute accepts.
-
-Windows has no `SO_REUSEPORT` equivalent, so multiple workers on one port do not distribute accepts. Scale on Windows by running one port per worker behind a proxy.
-
-This is an origin server: it answers `HTTP/1.0` requests with `505 HTTP Version Not Supported`, and absolute-form request targets (`GET http://host/path`) and `OPTIONS *` with `400 Bad Request`.
+| Component | Upstream commit | Date |
+|---|---|---|
+| [uWebSockets.js](https://github.com/uNetworking/uWebSockets.js) v20.67.0 | `faf115275bb9c55edf739a06406849e42e89ec04` | 2026-07-08 |
+| [uWebSockets](https://github.com/uNetworking/uWebSockets) | `fe7c01a477b688a7743f754fee33bdd78d52ad91` | 2026-07-07 |
+| [uSockets](https://github.com/uNetworking/uSockets) | `86097c490263ab662d62e8e7b541390bdec7d149` | 2026-04-13 |
