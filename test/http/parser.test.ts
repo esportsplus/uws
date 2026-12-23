@@ -845,7 +845,8 @@ describe('bodies', () => {
     it('accepts a chunked request sent one byte at a time', async () => {
         let id = `${++probes}`,
             request = `POST /probe/${id} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n05;a="b"\r\nhello\r\n0\r\nX-T: 1\r\n\r\n`,
-            result = await raw(server.port, Array.from(request + get('/hello')), { delay: 3 });
+            // Timers on Windows fire every 15 ms or so, which leaves long gaps between the two responses.
+            result = await raw(server.port, Array.from(request + get('/hello', ['Host: x', 'Connection: close'])), { delay: 3, idle: 2000, timeout: 8000 });
 
         expect(status(result.data)).toEqual(['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK']);
         expect(result.data.toString()).toContain('got hello');
